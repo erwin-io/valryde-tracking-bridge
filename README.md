@@ -1,2 +1,50 @@
-# valryde-tracking-bridge
-valryde-tracking-bridge
+# VALRYDE Tracking Bridge
+
+A standalone Node.js worker that reads Traccar's authenticated WebSocket and REST snapshots, validates GPS observations, and optionally writes tracking state to VALRYDE PostgreSQL/PostGIS. It does not run on Vercel, call Fastify per fix, or serve commuter traffic.
+
+## Run
+
+Use Node 22.12+ or 24. Run `npm ci`, copy `.env.example` to `.env`, provide the approved read-only Traccar credentials outside Git, and run `npm start`. The worker is plain JavaScript: no TypeScript build and no Express. It starts log-only by default. On the Traccar host the connection can be loopback; remote Traccar connections require HTTPS. Optional health listens on 127.0.0.1 only.
+
+For durable testing, run migrations in [valryde-api](https://github.com/erwin-io/valryde-api) against an isolated application database, provision a dedicated writer using its `db/grants/tracking_bridge_role.sql`, then set `TRACKING_DATABASE_URL` and explicitly enable persistence. Never point it at Traccar's database. Keep production config outside Git. The API remains the only migration owner.
+
+## Correctness and load
+
+- Ordering, replay protection, lease fencing, route compliance and freshness were carried over from API revision `7f05978af2d8593e205ef1cf12e3f9bc65b1417e`.
+- The optional short position window combines ordinary single-device frames across distinct devices. Each transaction holds at most 16 positions. Up to four transaction lanes are opt-in; the next set waits for all in-flight transactions, and the same device never appears in parallel lanes. Same-device frames, invalid fixes and packets containing status or events act as barriers. No distance filter; no confirmed stop or route transition is dropped to save writes.
+- PostgreSQL shares advisory lock order and the mapping/route-context contract with the API. A writer acknowledges results only after commit; a failed write triggers reconnect reconciliation. This recovers the current position, not a guaranteed replay of all missed historical observations.
+- This reduces transaction and mapping-query overhead. It does not skip the compliance check for valid fixes, change the 30-second freshness rule, or implement client push.
+- `BRIDGE_POSITION_WINDOW_MS=0` and `BRIDGE_WRITE_LANES=1` are the conservative defaults. Test the window and load on isolated infrastructure first. Do not treat a local replay as a production throughput rating.
+
+## Verify
+
+Run `npm test` for local behavior and wire tests. The PostGIS suite runs only when `TEST_DATABASE_URL` points to a disposable **loopback** database named **valryde_test** with the API migrations applied. Run `npm run test:db` for that focused suite. Never run it against a shared or production DB. Tests cover batches, lease rejection, duplicate and stale samples, route compliance, and WebSocket reconnect to durable state without Fastify.
+
+## Synthetic write replay
+
+On a freshly migrated, disposable loopback database named `valryde_test`, set
+`REPLAY_WRITE_LANES` to 1–4 and run
+`CONFIRM_DISPOSABLE_REPLAY=yes node scripts/replay-5000.js` with `TEST_DATABASE_URL`.
+It creates 5,000 synthetic vehicles and offers one fix each at 1,000 fixes/s to the production SQL writer. It reports completions and scheduled-to-commit lag. Discard the test database afterward. This isolates the database path and excludes actual tracker transport and client delivery.
+
+## Deploy and roll back
+
+Use a separately supervised process, a release pinned by commit, and a restricted database role. No change to the API deployment is needed to restart the bridge. Keep the old version available until validation passes; stop its writer and release the lease before allowing a replacement to write. On rollback reverse that order and reconcile from Traccar. A production cutover is an explicit operational step, not a side effect of importing or cloning this repo.
+
+## Initial validation (2026-12-20, Philippine time)
+
+Functional staging used a loopback Traccar test double over real HTTP and
+WebSocket and a disposable PostgreSQL 17 / PostGIS 3.5 database. It saved
+positions for distinct mapped jeepneys, reconnected, reconciled the newest fix,
+and rejected an older fix. No production tracker, database, or host was used.
+
+The local 5,000-vehicle SQL replay offered 1,000 fixes/s: one lane committed
+266 fixes/s with roughly 13.1 s p95 scheduled-to-commit lag. Four lanes committed
+all 5,000 fixes in 5.12 s (977 fixes/s including the final drain), with 326 ms
+p95 lag and 126 ms final drain after the last batch's scheduled time. This is one
+short run against loopback PostGIS, not sustained capacity, reconnect-burst,
+wide-area database, live Traccar, or map-delivery acceptance.
+
+There is no silent dropping of intermediate qualifying fixes. A future
+time-throttled latest-location projection needs its own parity tests because
+subsampling fixes before compliance evaluation changes the off-route behavior.

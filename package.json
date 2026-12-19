@@ -1,0 +1,22 @@
+{
+  "name": "valryde-tracking-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone VALRYDE Traccar telemetry worker",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "node src/bridge.js",
+    "test": "vitest run",
+    "test:db": "vitest run test/pg-tracking-writer.integration.test.js"
+  },
+  "dependencies": {
+    "dotenv": "18.0.0",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "vitest": "5.0.5"
+  }
+}

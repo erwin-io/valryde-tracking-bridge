@@ -1,0 +1,47 @@
+name: Tracking Bridge CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: valryde_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d valryde_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://postgres@127.0.0.1:5432/valryde_test
+      TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/valryde_test
+      TEST_DATABASE_SCHEMA: dbo
+      DATABASE_SCHEMA: dbo
+      DATABASE_SSL: "false"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/checkout@v7
+        with:
+          repository: erwin-io/valryde-api
+          ref: 7f05978af2d8593e205ef1cf12e3f9bc65b1417e
+          path: schema-source
+          persist-credentials: false
+      - run: npm ci --prefix schema-source
+      - name: Apply the pinned API migrations
+        run: JWT_SECRET="$(openssl rand -hex 32)" npm --prefix schema-source run db:migrate
+      - run: npm ci
+      - run: npm test
