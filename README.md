@@ -4,9 +4,14 @@ A standalone Node.js worker that reads Traccar's authenticated WebSocket and RES
 
 ## Run
 
-Use Node 22.12+ or 24. Run `npm ci`, copy `.env.example` to `.env`, provide the approved read-only Traccar credentials outside Git, and run `npm start`. The worker is plain JavaScript: no TypeScript build and no Express. It starts log-only by default. On the Traccar host the connection can be loopback; remote Traccar connections require HTTPS. Optional health listens on 127.0.0.1 only.
+Use Node 22.12+ or 24. Run `npm ci` and copy `.env.example` to `.env`. Set the dedicated read-only Traccar account and `VALRYDE_DATABASE_URL` for the VALRYDE application database. They are separate connections. On the Traccar host the provider connection can be loopback; remote Traccar requires HTTPS.
 
-For durable testing, run migrations in [valryde-api](https://github.com/erwin-io/valryde-api) against an isolated application database, provision a dedicated writer using its `db/grants/tracking_bridge_role.sql`, then set `TRACKING_DATABASE_URL` and explicitly enable persistence. Never point it at Traccar's database. Keep production config outside Git. The API remains the only migration owner.
+Run migrations in [valryde-api](https://github.com/erwin-io/valryde-api) against the intended application database, and provision the restricted writer login using its `db/grants/tracking_bridge_role.sql`. Never point the worker at Traccar’s database. The API remains the migration owner.
+
+- `npm start`: durable worker. Requires Postgres, the tracking schema, and the writer lease before listening to Traccar. Startup fails if any are unavailable. Later, while the database lease is lost, loopback health reports not ready. The default health port is 8091; `BRIDGE_HEALTH_PORT=0` disables the endpoint.
+- `npm run start:diagnostic`: explicit log-only worker, no Postgres connection or writes. If you enable its health port, the response identifies diagnostic mode.
+
+**Existing installations:** rename `TRACKING_DATABASE_URL` to `VALRYDE_DATABASE_URL` in the worker environment and remove `TRACKING_PERSISTENCE_ENABLED`. Keep the old setting values private. Normal startup refuses legacy settings to avoid silently turning an old log-only service into a writer. Use the diagnostic command if you intend not to write.
 
 ## Correctness and load
 

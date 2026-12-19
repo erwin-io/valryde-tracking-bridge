@@ -16,10 +16,14 @@ function log(message, fields = {}) {
     process.stdout.write(`${JSON.stringify({ time: new Date().toISOString(), component: 'tracking-bridge', message, ...fields })}\n`);
 }
 async function main() {
-    const config = loadBridgeConfig();
+    const args = process.argv.slice(2);
+    if (args.length > 1 || (args.length === 1 && args[0] !== '--diagnostic'))
+        throw new Error('Usage: node src/bridge.js [--diagnostic]');
+    const diagnostic = args.length === 1;
+    const config = loadBridgeConfig(process.env, { diagnostic });
     // The short combine window is only useful for the SQL writer.
     if (config.persistence === null) config.positionWindowMs = 0;
-    // Default: log-only (13a). Summaries only; coordinates and device identities are not logged.
+    // Diagnostic mode logs summaries only, never coordinates or device identities.
     let sink = (batch) => log('Telemetry accepted', {
         devices: batch.devices.length, positions: batch.positions.length, events: batch.events.length,
     });
@@ -30,6 +34,7 @@ async function main() {
             connectionString: config.persistence.databaseUrl,
             ssl: config.persistence.databaseSsl ? { rejectUnauthorized: true } : false,
             max: Math.max(4, config.writeLanes + 2),
+            connectionTimeoutMillis: 5_000,
             application_name: 'valryde-tracking-bridge',
             options: `-c search_path=${config.persistence.databaseSchema},public`,
         });
@@ -40,9 +45,21 @@ async function main() {
         sink = persistence.sink;
     }
     const bridge = new TrackingBridge(config, { client: new TraccarClient(config.traccar), log, sink });
-    if (persistence !== undefined)
-        log('Durable tracking persistence enabled', { leaseHeld: await persistence.start() });
-    const health = config.healthPort === 0 ? undefined : await startHealthServer(bridge, config.healthPort, persistence);
+    let health;
+    try {
+        if (persistence !== undefined) {
+            try {
+                const result = await pool.query({ text: "SELECT deployment_key FROM tracking_bridge_leases WHERE deployment_key = 'primary'", query_timeout: 5_000 });
+                if (result.rowCount !== 1) throw new Error();
+            } catch { throw new Error('Cannot verify VALRYDE Postgres or the tracking schema; check the database URL, migrations and bridge permissions'); }
+            if (!await persistence.start()) throw new Error('VALRYDE database writer lease is unavailable; check bridge permissions or another active writer');
+        }
+        if (config.healthPort !== 0) health = await startHealthServer(bridge, config.healthPort, persistence, { diagnostic });
+    } catch (error) {
+        await persistence?.stop();
+        await pool?.end();
+        throw error;
+    }
     let stopping = false;
     const shutdown = async (signal) => {
         if (stopping)
@@ -61,7 +78,7 @@ async function main() {
     process.once('SIGINT', () => void shutdown('SIGINT'));
     process.once('SIGTERM', () => void shutdown('SIGTERM'));
     bridge.start();
-    log('Tracking bridge started', { socketUrl: config.socketUrl, healthPort: config.healthPort || null });
+    log('Tracking bridge started', { mode: diagnostic ? 'diagnostic' : 'durable', socketUrl: config.socketUrl, healthPort: config.healthPort || null });
 }
 main().catch((error) => {
     const message = error instanceof Error ? error.message : 'Unknown startup error';

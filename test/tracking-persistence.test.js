@@ -133,14 +133,15 @@ describe('Stage 13b B4 durable persistence supervisor', () => {
         await f.persistence.stop();
         expect(f.leases.release).toHaveBeenCalledTimes(1);
     });
-    it('keeps durable persistence off unless explicitly enabled with its own database URL', () => {
+    it('requires VALRYDE Postgres normally and refuses possibly unsafe legacy startup', () => {
         const env = { TRACCAR_BASE_URL: 'http://127.0.0.1:8082', TRACCAR_EMAIL: 'bridge@example.test', TRACCAR_PASSWORD: 'x' };
-        expect(loadBridgeConfig(env).persistence).toBeNull();
-        expect(loadBridgeConfig({ ...env, TRACKING_PERSISTENCE_ENABLED: 'false' }).persistence).toBeNull();
-        expect(() => loadBridgeConfig({ ...env, TRACKING_PERSISTENCE_ENABLED: 'yes' })).toThrow(/true or false/);
-        expect(() => loadBridgeConfig({ ...env, TRACKING_PERSISTENCE_ENABLED: 'true' })).toThrow(/TRACKING_DATABASE_URL/);
-        expect(loadBridgeConfig({
-            ...env, TRACKING_PERSISTENCE_ENABLED: 'true', TRACKING_DATABASE_URL: 'postgres://bridge@localhost/valryde',
-        }).persistence).toEqual({ databaseUrl: 'postgres://bridge@localhost/valryde', databaseSchema: 'dbo', databaseSsl: false });
+        const db = { VALRYDE_DATABASE_URL: 'postgres://bridge@localhost/valryde' };
+        expect(() => loadBridgeConfig(env)).toThrow('VALRYDE_DATABASE_URL is required');
+        expect(() => loadBridgeConfig({ ...env, VALRYDE_DATABASE_URL: 'https://example.test/foo' })).toThrow('PostgreSQL URL');
+        expect(() => loadBridgeConfig({ ...env, ...db, TRACKING_PERSISTENCE_ENABLED: 'false' })).toThrow('Remove TRACKING_PERSISTENCE_ENABLED');
+        expect(() => loadBridgeConfig({ ...env, TRACKING_DATABASE_URL: db.VALRYDE_DATABASE_URL })).toThrow('rename TRACKING_DATABASE_URL');
+        expect(loadBridgeConfig({ ...env, ...db }).persistence).toEqual({ databaseUrl: db.VALRYDE_DATABASE_URL, databaseSchema: 'dbo', databaseSsl: false });
+        expect(loadBridgeConfig({ ...env, ...db }).healthPort).toBe(8091);
+        expect(loadBridgeConfig({ ...env, VALRYDE_DATABASE_URL: 'not-a-url', TRACKING_PERSISTENCE_ENABLED: 'false' }, { diagnostic: true }).persistence).toBeNull();
     });
 });

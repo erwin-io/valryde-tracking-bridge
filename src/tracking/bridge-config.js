@@ -1,11 +1,12 @@
 import { bounded, loadTraccarConfig } from './traccar-config.js';
 // Operational settings only; these are not route-compliance or commuter-availability thresholds.
-export function loadBridgeConfig(source = process.env) {
+export function loadBridgeConfig(source = process.env, { diagnostic = false } = {}) {
+    const persistence = diagnostic ? null : loadPersistenceConfig(source);
     const traccar = loadTraccarConfig(source);
     const config = {
         traccar,
         socketUrl: `${traccar.baseUrl.replace(/^http/, 'ws')}/api/socket`,
-        healthPort: bounded(source, 'BRIDGE_HEALTH_PORT', 0, 0, 65_535),
+        healthPort: bounded(source, 'BRIDGE_HEALTH_PORT', diagnostic ? 0 : 8091, 0, 65_535),
         connectTimeoutMs: bounded(source, 'BRIDGE_CONNECT_TIMEOUT_MS', 5_000, 100, 60_000),
         silenceTimeoutMs: bounded(source, 'BRIDGE_SILENCE_TIMEOUT_MS', 120_000, 1_000, 600_000),
         reconnectBaseMs: bounded(source, 'BRIDGE_RECONNECT_BASE_MS', 1_000, 1, 60_000),
@@ -21,18 +22,19 @@ export function loadBridgeConfig(source = process.env) {
     };
     if (config.reconnectMaxMs < config.reconnectBaseMs)
         throw new Error('Bridge reconnect maximum must cover base delay');
-    return { ...config, persistence: loadPersistenceConfig(source) };
+    return { ...config, persistence };
 }
-// Off unless explicitly enabled; enabling needs a separately approved database identity (M4 grants).
 function loadPersistenceConfig(source) {
-    const flag = source.TRACKING_PERSISTENCE_ENABLED ?? 'false';
-    if (flag === 'false')
-        return null;
-    if (flag !== 'true')
-        throw new Error('TRACKING_PERSISTENCE_ENABLED must be true or false');
-    const databaseUrl = source.TRACKING_DATABASE_URL ?? '';
-    if (databaseUrl.length === 0)
-        throw new Error('TRACKING_DATABASE_URL is required when persistence is enabled');
+    // Refuse old configurations rather than silently turning a former log-only service into a writer.
+    if (source.TRACKING_PERSISTENCE_ENABLED !== undefined || source.TRACKING_DATABASE_URL !== undefined)
+        throw new Error('Remove TRACKING_PERSISTENCE_ENABLED and rename TRACKING_DATABASE_URL to VALRYDE_DATABASE_URL; use npm run start:diagnostic for log-only');
+    const databaseUrl = source.VALRYDE_DATABASE_URL?.trim() ?? '';
+    if (!databaseUrl) throw new Error('VALRYDE_DATABASE_URL is required; use npm run start:diagnostic for log-only');
+    try {
+        const parsed = new URL(databaseUrl);
+        if (!['postgres:', 'postgresql:'].includes(parsed.protocol) || !parsed.hostname || parsed.pathname.length < 2)
+            throw new Error();
+    } catch { throw new Error('VALRYDE_DATABASE_URL must be a PostgreSQL URL with a host and database'); }
     const databaseSchema = source.DATABASE_SCHEMA ?? 'dbo';
     if (!/^[a-z_][a-z0-9_]*$/.test(databaseSchema))
         throw new Error('DATABASE_SCHEMA must be a lowercase PostgreSQL identifier');

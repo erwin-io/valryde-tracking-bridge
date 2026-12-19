@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadBridgeConfig } from '../src/tracking/bridge-config.js';
+import { loadBridgeConfig as configForMode } from '../src/tracking/bridge-config.js';
+const loadBridgeConfig = source => configForMode(source, { diagnostic: true });
 import { TelemetryGate, normalizePosition } from '../src/tracking/telemetry.js';
 import { TraccarError } from '../src/tracking/traccar-client.js';
 import { TrackingBridge } from '../src/tracking/tracking-bridge.js';

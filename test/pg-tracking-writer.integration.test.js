@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { loadBridgeConfig } from '../src/tracking/bridge-config.js';
+import { loadBridgeConfig as configForMode } from '../src/tracking/bridge-config.js';
+const loadBridgeConfig = source => configForMode(source, { diagnostic: true });
 import { TrackingBridge } from '../src/tracking/tracking-bridge.js';
 import { TraccarClient } from '../src/tracking/traccar-client.js';
 import { TrackingPersistence } from '../src/tracking/tracking-persistence.js';

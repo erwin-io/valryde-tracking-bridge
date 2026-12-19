@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/bridge.js",
+    "start:diagnostic": "node src/bridge.js --diagnostic",
     "test": "vitest run",
     "test:db": "vitest run test/pg-tracking-writer.integration.test.js"
   },
