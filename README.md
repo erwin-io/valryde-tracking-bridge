@@ -11,8 +11,6 @@ Run migrations in [valryde-api](https://github.com/erwin-io/valryde-api) against
 - `npm start`: durable worker. Requires Postgres, the tracking schema, and the writer lease before listening to Traccar. Startup fails if any are unavailable. Later, while the database lease is lost, loopback health reports not ready. The default health port is 8091; `BRIDGE_HEALTH_PORT=0` disables the endpoint.
 - `npm run start:diagnostic`: explicit log-only worker, no Postgres connection or writes. If you enable its health port, the response identifies diagnostic mode.
 
-**Existing installations:** rename `TRACKING_DATABASE_URL` to `VALRYDE_DATABASE_URL` in the worker environment and remove `TRACKING_PERSISTENCE_ENABLED`. Keep the old setting values private. Normal startup refuses legacy settings to avoid silently turning an old log-only service into a writer. Use the diagnostic command if you intend not to write.
-
 ## Correctness and load
 
 - Ordering, replay protection, lease fencing, route compliance and freshness were carried over from API revision `7f05978af2d8593e205ef1cf12e3f9bc65b1417e`.

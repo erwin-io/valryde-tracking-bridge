@@ -25,9 +25,6 @@ export function loadBridgeConfig(source = process.env, { diagnostic = false } = 
     return { ...config, persistence };
 }
 function loadPersistenceConfig(source) {
-    // Refuse old configurations rather than silently turning a former log-only service into a writer.
-    if (source.TRACKING_PERSISTENCE_ENABLED !== undefined || source.TRACKING_DATABASE_URL !== undefined)
-        throw new Error('Remove TRACKING_PERSISTENCE_ENABLED and rename TRACKING_DATABASE_URL to VALRYDE_DATABASE_URL; use npm run start:diagnostic for log-only');
     const databaseUrl = source.VALRYDE_DATABASE_URL?.trim() ?? '';
     if (!databaseUrl) throw new Error('VALRYDE_DATABASE_URL is required; use npm run start:diagnostic for log-only');
     try {
