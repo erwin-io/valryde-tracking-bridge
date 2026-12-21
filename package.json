@@ -15,7 +15,8 @@
   },
   "dependencies": {
     "dotenv": "18.0.0",
-    "pg": "8.23.1"
+    "pg": "8.23.1",
+    "pusher": "5.3.4"
   },
   "devDependencies": {
     "vitest": "5.0.5"

@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import { TrackingContextService } from './services/tracking-context-service.js';
 import { TransitService } from './services/transit-service.js';
+import { configuredAdminInvalidator } from './tracking/admin-invalidator.js';
 import { loadBridgeConfig } from './tracking/bridge-config.js';
 import { startHealthServer } from './tracking/bridge-health.js';
 import { TraccarClient } from './tracking/traccar-client.js';
@@ -29,6 +30,7 @@ async function main() {
     });
     let pool;
     let persistence;
+    const adminInvalidator = config.persistence === null ? undefined : configuredAdminInvalidator(process.env, log);
     if (config.persistence !== null) {
         pool = new pg.Pool({
             connectionString: config.persistence.databaseUrl,
@@ -41,6 +43,7 @@ async function main() {
         const writer = new TrackingStateWriter(pool, new TrackingContextService(new TransitService(pool)));
         persistence = new TrackingPersistence(writer, new TrackingLeaseService(pool), {
             ownerId: randomUUID(), log, lanes: config.writeLanes, phase: () => bridge.state,
+            onMaterializedChange: () => adminInvalidator?.notify(),
         });
         sink = persistence.sink;
     }
@@ -70,6 +73,7 @@ async function main() {
             bridge.stop().then(async () => { await persistence?.stop(); await pool?.end(); return true; }),
             delay(config.shutdownTimeoutMs, false),
         ]);
+        adminInvalidator?.close();
         health?.close();
         if (!drained)
             log('Shutdown deadline exceeded; exiting with in-flight work abandoned');
