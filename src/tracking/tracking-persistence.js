@@ -91,7 +91,7 @@ export class TrackingPersistence {
             const results = Array.isArray(applied) ? applied : [applied];
             for (const result of results) {
                 this.#counts.set(result.disposition, (this.#counts.get(result.disposition) ?? 0) + 1);
-                if (result.materializedChange) this.#materialized();
+                if (result.materializedChange) this.#lastCommitAt = this.#now();
             }
         }
         catch (error) {
@@ -100,12 +100,6 @@ export class TrackingPersistence {
             this.#lastError = error instanceof LeaseLostError ? 'LEASE_LOST' : 'WRITE_FAILED';
             throw error;
         }
-    }
-    #materialized() {
-        this.#lastCommitAt = this.#now();
-        // The commit already happened. Realtime notification must never invalidate the lease.
-        try { this.#options.onMaterializedChange?.(); }
-        catch { this.#log('Admin realtime invalidation unavailable'); }
     }
     /** Idempotent: stops ticks, waits for the running one, then releases only a still-matching lease. */
     async stop() {
@@ -153,7 +147,7 @@ export class TrackingPersistence {
             return;
         try {
             if (await this.#writer.sweep(lease, this.#options.sweepBatch ?? 100) > 0)
-                this.#materialized();
+                this.#lastCommitAt = this.#now();
         }
         catch {
             // A failed sweep also makes the cached lease unsafe for subsequent writes.

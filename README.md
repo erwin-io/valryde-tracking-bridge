@@ -51,3 +51,11 @@ wide-area database, live Traccar, or map-delivery acceptance.
 There is no silent dropping of intermediate qualifying fixes. A future
 time-throttled latest-location projection needs its own parity tests because
 subsampling fixes before compliance evaluation changes the off-route behavior.
+
+## Realtime boundary
+
+The Tracking Bridge only ingests Traccar's private WebSocket/REST stream and commits
+authorized application tracking state. It has no client transport or provider
+credentials. The separate VALRYDE API WebSocket gateway detects committed
+`vehicle_latest_states` revisions and authorized clients reconcile via REST.
+A gateway outage therefore does not affect the Bridge writer lease or GPS commits.
