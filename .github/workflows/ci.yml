@@ -81,6 +81,8 @@ jobs:
             $denied = $false
             try { & $script -Action Validate } catch { $denied = $true }
             if (-not $denied) { throw 'Test-only worker was accepted as a durable service' }
+            # The negative test intentionally exits Node with 1; GitHub checks LASTEXITCODE at step end.
+            $global:LASTEXITCODE = 0
           } finally {
             Remove-Item -LiteralPath '.env' -Force -ErrorAction SilentlyContinue
           }
