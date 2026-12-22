@@ -106,6 +106,151 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         expect(row.fresh_until.getTime()).toBe(fix + 30_000);
         expect(row.mapping_fingerprint).toMatch(/^[0-9a-f]{64}$/);
     });
+    it('publishes private projection only after durable commit and ignores projection outages', async () => {
+        const vehicle = await eligibleVehicle();
+        const fix = await dbNow(-2000);
+        const observations = [];
+        let logged = false;
+        const shadow = new TrackingStateWriter(pool, contexts, {
+            afterCommit: async record => {
+                const row = await state(record.jeepneyId);
+                expect(row.revision).toBe(record.revision);
+                observations.push(record);
+                throw new Error('fixture shadow outage');
+            },
+            projectionFailure: () => { logged = true; },
+        });
+        const result = await shadow.apply(observation(vehicle, fix), lease);
+        expect(result.disposition).toBe('APPLIED');
+        expect(observations).toHaveLength(1);
+        expect(observations[0].jeepneyId).toBe(vehicle.jeepneyId);
+        expect(observations[0].traccar_position_id).toBeUndefined();
+        expect(logged).toBe(true);
+        await expect(shadow.apply(observation(vehicle, fix + 1000), { ...lease, ownerId:randomUUID() })).rejects.toBeInstanceOf(LeaseLostError);
+        expect(observations).toHaveLength(1);
+    });
+    it('adaptive candidate reduces SQL checkpoints while every fix still drives deviation/re-entry and revisions', async () => {
+        const vehicle = await eligibleVehicle();
+        const start = await dbNow(0);
+        await pool.query("UPDATE tracking_bridge_leases SET expires_at=clock_timestamp()+interval '2 minutes' WHERE deployment_key='primary'");
+        let now = start, records = [];
+        const shadow = new TrackingStateWriter(pool, contexts, {
+            adaptiveCheckpoint:true, databaseNow:()=>new Date(now),
+            afterCommit:async record=>{records.push(record);return 1;},
+        });
+        const send = async (seconds, outside=false) => {
+            now = start+seconds*1000;
+            return shadow.apply(observation(vehicle,now-100,{longitude:outside?123.89:123.88}),lease);
+        };
+        try {
+            expect((await send(0)).revision).toBe('1');
+            expect((await send(10)).revision).toBe('2');
+            expect((await state(vehicle.jeepneyId)).revision).toBe('1');
+            expect((await send(20,true)).revision).toBe('3');
+            expect((await send(30,true)).revision).toBe('4');
+            expect((await state(vehicle.jeepneyId)).revision).toBe('1');
+            expect((await send(40,true)).revision).toBe('5');
+            expect((await state(vehicle.jeepneyId)).revision).toBe('5');
+            expect((await state(vehicle.jeepneyId)).route_compliance).toBe('OFF_ROUTE');
+            expect((await send(50)).revision).toBe('6');
+            expect((await state(vehicle.jeepneyId)).revision).toBe('5');
+            expect((await send(60)).revision).toBe('7');
+            expect((await state(vehicle.jeepneyId)).revision).toBe('7');
+            expect((await state(vehicle.jeepneyId)).route_compliance).toBe('ON_ROUTE');
+            const events=await pool.query('SELECT event_type,state_revision::text FROM route_compliance_events WHERE jeepney_id=$1 ORDER BY state_revision',[vehicle.jeepneyId]);
+            expect(events.rows).toEqual([{event_type:'ROUTE_DEVIATION',state_revision:'5'},{event_type:'ROUTE_REENTRY',state_revision:'7'}]);
+            expect(records.map(record=>record.revision)).toEqual(['1','2','3','4','5','6','7']);
+            const restarted=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async()=>1,databaseNow:()=>new Date(now)});
+            await expect(restarted.apply(observation(vehicle,now-50),lease)).rejects.toThrow('tail recovery required');
+        } finally { await leases.heartbeat(lease); }
+    });
+    it('adaptive uninterrupted routine fixes produce only first and periodic durable checkpoints', async () => {
+        const vehicle=await eligibleVehicle();
+        const start=await dbNow(0);
+        await pool.query("UPDATE tracking_bridge_leases SET expires_at=clock_timestamp()+interval '2 minutes' WHERE deployment_key='primary'");
+        let now=start, delivered=0;
+        const shadow=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,databaseNow:()=>new Date(now),
+            afterCommit:async()=>{delivered++;return 1;}});
+        try {
+            const checkpoints=[];
+            for(const seconds of [0,10,20,30,40,50,61]){
+                now=start+seconds*1000;
+                const result=await shadow.apply(observation(vehicle,now-100,{latitude:10.3+seconds/100000}),lease);
+                const row=await state(vehicle.jeepneyId);
+                if(row.revision===result.revision)checkpoints.push(seconds);
+            }
+            expect(checkpoints).toEqual([0,61]);expect(delivered).toBe(7);
+            expect((await state(vehicle.jeepneyId)).revision).toBe('7');
+        } finally { await leases.heartbeat(lease); }
+    });
+    it('recovers routine anchored real-provider tail under a new lease and rejects ambiguous recovery', async () => {
+        const vehicle=await eligibleVehicle();
+        const fix=await dbNow(-5000);
+        const initial=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async()=>1});
+        const first=observation(vehicle,fix,{motion:true});
+        expect((await initial.apply(first,lease)).revision).toBe('1');
+        await initial.applyStatus({deviceId:vehicle.deviceId,uniqueId:vehicle.uniqueId,status:'online',
+            lastUpdate:first.fixTime,source:'DEVICE',sequence:'1'},lease);
+        const second=observation(vehicle,fix+1000,{motion:true,latitude:10.3001});
+        const third=observation(vehicle,fix+2000,{motion:true,latitude:10.3002});
+        await initial.apply(second,lease);await initial.apply(third,lease);
+        const old=await state(vehicle.jeepneyId);
+        expect(old.revision).toBe('2');
+        expect(old.traccar_position_id).toBe(first.positionId);
+        await leases.release(lease);lease=await acquired(randomUUID());
+        const raw = item=>({id:item.positionId,deviceId:item.deviceId,valid:item.valid,
+            latitude:item.latitude,longitude:item.longitude,fixTime:item.fixTime,deviceTime:item.deviceTime,
+            serverTime:item.serverTime,speed:item.speedKph/1.852,course:item.heading,motion:item.motion});
+        const restored=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async()=>1});
+        const input={history:[raw(first),raw(second),raw(third)],latestPositionId:third.positionId,deviceStatus:'ONLINE',providerEvents:[]};
+        await expect(restored.recoverAdaptiveRoutine(vehicle.uniqueId,lease,{...input,history:[raw(second),raw(third)]})).rejects.toThrow('anchor');
+        const result=await restored.recoverAdaptiveRoutine(vehicle.uniqueId,lease,input);
+        expect(result.revision).toBe('5');
+        const recovered=await state(vehicle.jeepneyId);
+        expect(recovered).toMatchObject({writer_fence:lease.fence,revision:'5',traccar_position_id:third.positionId,
+            latitude:third.latitude,route_compliance:'ON_ROUTE'});
+        expect((await restored.apply(observation(vehicle,fix+3000,{motion:true}),lease)).revision).toBe('6');
+        expect((await state(vehicle.jeepneyId)).revision).toBe('5');
+    });
+    it('audited recovery persists each verified raw compliance event once with recovered checkpoint', async () => {
+        const vehicle=await eligibleVehicle();
+        const fix=await dbNow(-6000);
+        const initial=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async()=>1});
+        const first=observation(vehicle,fix,{motion:true});
+        await initial.apply(first,lease);
+        await initial.applyStatus({deviceId:vehicle.deviceId,uniqueId:vehicle.uniqueId,status:'online',
+            lastUpdate:first.fixTime,source:'DEVICE',sequence:'1'},lease);
+        const outside=[1,2,3].map(n=>observation(vehicle,fix+n*1000,{motion:true,longitude:123.89}));
+        await leases.release(lease);lease=await acquired(randomUUID());
+        const raw=item=>({id:item.positionId,deviceId:item.deviceId,valid:item.valid,latitude:item.latitude,
+            longitude:item.longitude,fixTime:item.fixTime,deviceTime:item.deviceTime,serverTime:item.serverTime,
+            speed:item.speedKph/1.852,course:item.heading,motion:item.motion});
+        const recovery={history:[raw(first),...outside.map(raw)],latestPositionId:outside.at(-1).positionId,
+            deviceStatus:'ONLINE',providerEvents:[]};
+        const restored=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async()=>1});
+        await expect(restored.recoverAdaptiveRoutine(vehicle.uniqueId,lease,recovery)).rejects.toThrow('compliance event');
+        expect((await state(vehicle.jeepneyId)).revision).toBe('2');
+        expect((await events(vehicle.jeepneyId))).toHaveLength(0);
+        const result=await restored.recoverAdaptiveRoutine(vehicle.uniqueId,lease,{...recovery,allowHistoricalEvents:true});
+        expect(result.revision).toBe('6');
+        expect(await state(vehicle.jeepneyId)).toMatchObject({route_compliance:'OFF_ROUTE',revision:'6',writer_fence:lease.fence});
+        expect(await events(vehicle.jeepneyId)).toMatchObject([{event_type:'ROUTE_DEVIATION',state_revision:'5',
+            traccar_position_id:outside.at(-1).positionId}]);
+        // A repeat starts from the atomically advanced anchor; no duplicate event.
+        await restored.recoverAdaptiveRoutine(vehicle.uniqueId,lease,{...recovery,allowHistoricalEvents:true});
+        expect(await events(vehicle.jeepneyId)).toHaveLength(1);
+    });
+    it('adaptive candidate forces reconciliation when private live commit is not acknowledged', async () => {
+        const vehicle=await eligibleVehicle();
+        let ok=true;
+        const shadow=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async()=>ok?1:0});
+        const fix=await dbNow(-2000);
+        expect((await shadow.apply(observation(vehicle,fix),lease)).revision).toBe('1');
+        ok=false;
+        await expect(shadow.apply(observation(vehicle,fix+1000),lease)).rejects.toThrow('tail recovery required');
+        expect((await state(vehicle.jeepneyId)).revision).toBe('1');
+        await expect(shadow.apply(observation(vehicle,fix+1500),lease)).rejects.toThrow('tail recovery required');
+    });
     it('saves two distinct jeepneys in one atomic batch and rejects an expired lease', async () => {
         const a = await eligibleVehicle();
         const b = await eligibleVehicle();

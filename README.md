@@ -59,3 +59,35 @@ authorized application tracking state. It has no client transport or provider
 credentials. The separate VALRYDE API WebSocket gateway detects committed
 `vehicle_latest_states` revisions and authorized clients reconcile via REST.
 A gateway outage therefore does not affect the Bridge writer lease or GPS commits.
+
+## Optional adaptive live-store shadow (development slice)
+Set `BRIDGE_REDIS_URL` to a private verified-TLS Redis URL or loopback URL in
+disposable development only. The fenced SQL writer remains unchanged in
+authority, frequency, compliance evaluation, and event persistence. After a
+material state commit, it publishes a private sanitized vehicle projection
+with fence, revision, context, route, measured telemetry and resolution-7 H3
+candidate cell. Redis commits the latest key and publish together, compares
+decimal-string versions without floating-point truncation, expires live
+state at the actual fix's expiry and removes the latest key on tombstones.
+The optional shadow's failure does not roll back durable SQL updates. It is
+not a production read authority or the reduced-checkpoint writer yet; the
+remaining changes require a safe rebuild/recovery and lease/context
+validation across the gateway. Never expose the private Redis channel.
+
+### Reduced-checkpoint candidate (loopback integration only)
+An injected adaptive writer mode maintains the whole accepted fix state under
+an uninterrupted fence, acknowledges private live-store publication, and
+persists first/periodic/material checkpoints and significant compliance
+events. It rejects any unacknowledged live write and restart requiring tail
+recovery. It is deliberately not a production configuration. The explicit
+`BRIDGE_ADAPTIVE_TEST_ONLY=yes` path accepts only NODE_ENV=test with loopback
+`valryde_test` Postgres, Traccar and Redis; no real customer data or remote
+connections. See docs-adaptive-checkpoint-cutover.md for recovery and
+reader-cutover conditions.
+
+The restricted candidate now recovers a bounded, anchored unchanged-generation
+Traccar raw history tail before publishing under the replacement lease. Actual
+routine restart and follow-up real fix pass. Historical compliance transitions
+with verified inputs are written atomically with the recovered checkpoint;
+conflicting or unverifiable history/status remains fail-closed. Production
+release, long outage recovery and complete scenario/load parity are not proven.

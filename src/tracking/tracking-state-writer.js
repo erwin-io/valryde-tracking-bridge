@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { lockTrackingContexts } from '../db/tracking-context.js';
 import { applyQualifyingFix, expireCompliance, resetCompliance, } from './route-compliance.js';
+import { replayValidatedTail, selectCheckpointTail } from './checkpoint-tail.js';
+import { checkpointRequired } from './checkpoint-policy.js';
+import { projectionOf } from './live-projection.js';
 import { LeaseLostError } from './tracking-lease.js';
 // Frozen Stage 13b values (B0 matrix M2, Amendment 1 X7); deliberately not configuration.
 const freshnessMs = 30_000;
@@ -36,6 +39,14 @@ export class TrackingStateWriter {
     #random;
     #sleep;
     #databaseNow;
+    #afterCommit;
+    #projectionFailure;
+    #pending = new WeakMap();
+    #adaptive;
+    #adaptiveQueue = Promise.resolve();
+    #hot = new Map();
+    #adaptivePending = new WeakMap();
+    #recoveryRequired = new Set();
     constructor(pool, contexts, dependencies = {}) {
         this.pool = pool;
         this.contexts = contexts;
@@ -43,6 +54,12 @@ export class TrackingStateWriter {
         this.#random = dependencies.random ?? Math.random;
         this.#sleep = dependencies.sleep ?? delay;
         this.#databaseNow = dependencies.databaseNow;
+        this.#afterCommit = dependencies.afterCommit;
+        this.#projectionFailure = dependencies.projectionFailure;
+        // Experimental injected test-only mode; not exposed through runtime
+        // config until the persisted tail recovery and reader cutover pass.
+        this.#adaptive = dependencies.adaptiveCheckpoint === true;
+        if (this.#adaptive && !this.#afterCommit) throw new Error('Adaptive checkpoint mode requires acknowledged live store writes');
     }
     async apply(observation, lease) {
         const parsed = parse(observation);
@@ -55,6 +72,102 @@ export class TrackingStateWriter {
             return outcome('UNMAPPED');
         return this.transaction((client) => this.applyLocked(client, jeepneyId, lease, { kind: 'POSITION', observation, parsed }));
     }
+    async adaptiveRecoveryRequest(uniqueId,lease) {
+        if(!this.#adaptive)return null;
+        const result=await this.pool.query(`SELECT s.jeepney_id,s.revision,s.writer_fence,s.fix_time,s.observed_at,
+          s.traccar_device_id,s.traccar_position_id,s.updated_at FROM vehicle_latest_states s
+          JOIN traccar_device_mappings m ON m.jeepney_id=s.jeepney_id WHERE m.traccar_unique_id=$1`,[uniqueId]);
+        const row=result.rows[0];
+        if(row===undefined)return null;
+        const hot=this.#hot.get(row.jeepney_id);
+        if(!this.#recoveryRequired.has(row.jeepney_id)&&hot?.writer_fence===lease.fence&&hot.durableRevision===row.revision)return null;
+        const now=Date.now();
+        if(!(row.fix_time instanceof Date)||now-row.fix_time.getTime()>120_000||row.fix_time>new Date(now))
+            throw new Error('Adaptive checkpoint recovery time window unavailable');
+        return {deviceId:row.traccar_device_id,anchorAt:row.updated_at.toISOString(),
+            range:{from:new Date(+row.fix_time-1000).toISOString(),to:new Date(now).toISOString()}};
+    }
+    /**
+     * Experimental anchored recovery of a routine, unambiguous Traccar tail.
+     * The caller must retrieve complete raw history and current device status
+     * from the authenticated provider while the new lease is RECONCILING.
+     * If a historical transition or missing anchor is found, fail closed;
+     * audited full event replay has not yet been activated.
+     */
+    async recoverAdaptiveRoutine(uniqueId, lease, { history, latestPositionId, deviceStatus, providerEvents, allowHistoricalEvents=false }) {
+        if (!this.#adaptive) throw new Error('Adaptive recovery only exists in the isolated candidate');
+        if (!Array.isArray(providerEvents) || providerEvents.length !== 0) {
+            throw new Error('Adaptive tail contains unverified provider events');
+        }
+        const found=await this.pool.query('SELECT jeepney_id FROM traccar_device_mappings WHERE traccar_unique_id=$1',[uniqueId]);
+        const jeepneyId=found.rows[0]?.jeepney_id;
+        if(jeepneyId===undefined)throw new Error('Adaptive mapping no longer exists');
+        return this.transaction(async client=>{
+            await this.requireLease(client,lease);
+            await lockTrackingContexts(client,[jeepneyId]);
+            const context=await this.contexts.resolve(jeepneyId,client), mapping=context.mapping;
+            const direction=context.effectiveRouteDirection?.direction;
+            if(!mapping||mapping.traccarUniqueId!==uniqueId||!context.telemetryEligible||
+               context.routeUsability!=='USABLE'||!direction)throw new Error('Adaptive recovery context changed');
+            const saved=await client.query(`SELECT ${columns.join(', ')},revision,updated_at
+              FROM vehicle_latest_states WHERE jeepney_id=$1 FOR UPDATE`,[jeepneyId]);
+            const durable=saved.rows[0];
+            if(!durable||durable.tracker_status!==deviceStatus||deviceStatus!=='ONLINE'||
+               durable.route_direction_id!==direction.id)throw new Error('Adaptive recovery status or route changed');
+            const mappingFingerprint=sha256([mapping.mappingId,mapping.mappedAt.toISOString(),mapping.gpsDeviceId,
+                mapping.gpsSetupRequestId,mapping.traccarUniqueId]);
+            const contextFingerprint=sha256(contextIdentity(context,mappingFingerprint));
+            if(durable.context_fingerprint!==contextFingerprint||durable.mapping_fingerprint!==mappingFingerprint)
+                throw new Error('Adaptive recovery generation changed');
+            const tail=selectCheckpointTail(durable,history,{deviceId:durable.traccar_device_id,
+                contextVersion:context.contextVersion,mappingFingerprint});
+            if(String(tail.at(-1)?.id??durable.traccar_position_id)!==String(latestPositionId))
+                throw new Error('Adaptive tail does not cover provider latest position');
+            const replay=await replayValidatedTail(durable,tail,async position=>{
+                const result=await client.query(`SELECT ST_Distance(point.g,rd.geometry::geography,true) AS distance_m,
+                  ST_DWithin(point.g,rd.geometry::geography,rd.corridor_m,true) AS inside,rd.corridor_m
+                  FROM route_directions rd,(SELECT ST_SetSRID(ST_MakePoint($2::float8,$3::float8),4326)::geography AS g) point
+                  WHERE rd.id=$1`,[direction.id,position.longitude,position.latitude]);
+                return {distanceM:result.rows[0]?.distance_m,inside:result.rows[0]?.inside,corridorM:result.rows[0]?.corridor_m};
+            },{allowHistoricalEvents});
+            const recovered=replay.next;
+            await this.requireLease(client,lease);
+            const now=(await client.query('SELECT clock_timestamp() AS now')).rows[0].now;
+            if(recovered.fix_time>now)throw new Error('Adaptive replay returned future fix');
+            const next=pick(recovered);
+            next.writer_fence=lease.fence;
+            // The retrieval is now, not an invented historical bridge receipt.
+            if(tail.length)Object.assign(next,{received_at:now,last_successful_update_at:now});
+            if(next.fresh_until<now){
+                Object.assign(next,{location_status:'STALE',location_reason:'EXPIRED',motion_status:'UNKNOWN'});
+                expireCompliance(next,now);
+            }
+            const revision=String(BigInt(durable.revision)+BigInt(tail.length)+1n);
+            const values=columns.map(column=>next[column]);
+            const committed=await client.query(`UPDATE vehicle_latest_states
+              SET ${columns.map((column,index)=>column+' = $'+(index+4)).join(', ')},
+                revision=$${columns.length+4},updated_at=clock_timestamp()
+              WHERE jeepney_id=$1 AND revision=$2 AND writer_fence<=$3 RETURNING revision`,
+              [jeepneyId,durable.revision,lease.fence,...values,revision]);
+            if(committed.rows[0]?.revision!==revision)throw new LeaseLostError();
+            for(const event of replay.events){
+                const eventRevision=String(BigInt(durable.revision)+BigInt(event.sequence));
+                // Final recovered checkpoint and every verified historical transition
+                // are one transaction. An already committed event implies a newer
+                // checkpoint anchor; a conflicting revision is not silently ignored.
+                await client.query(`INSERT INTO route_compliance_events(jeepney_id,route_direction_id,mapping_id,context_version,
+                  context_fingerprint,state_revision,event_type,from_state,to_state,fix_time,traccar_position_id,
+                  distance_m,corridor_m,operator_id_at_event)
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+                  [jeepneyId,direction.id,mapping.mappingId,context.contextVersion,contextFingerprint,eventRevision,
+                    event.eventType,event.fromState,event.toState,event.fixTime,event.positionId,event.distanceM,event.corridorM,context.operatorId]);
+            }
+            const finalized=outcome('RECONCILED',null,true,revision);
+            this.#pending.set(finalized,projectionOf(jeepneyId,next,lease,revision,direction.corridorM));
+            this.#adaptivePending.set(finalized,{jeepneyId,state:{...next,revision,durableRevision:revision},recovered:true});
+            return finalized;
+        });
+    }
     /** Tracker connectivity (B4-1): same lease, key, context revalidation and CAS as positions. */
     /**
      * Batch only positions. Preserve input order, recheck mappings under the shared locks,
@@ -65,6 +178,8 @@ export class TrackingStateWriter {
             throw new RangeError('Position batch must contain 1–16 items');
         if (observations.length === 1)
             return [await this.apply(observations[0], lease)];
+        if (this.#adaptive && new Set(observations.map(item=>item.uniqueId)).size !== observations.length)
+            throw new Error('Adaptive checkpoint batches require distinct devices');
         const items = observations.map((observation) => ({ observation, parsed: parse(observation) }));
         return this.transaction(async (client) => {
             // Lock order is lease first, then all advisory keys in canonical order.
@@ -141,8 +256,20 @@ export class TrackingStateWriter {
         if (item !== null && (mapping === null || mapping.traccarUniqueId !== item.observation.uniqueId)) {
             return outcome('UNMAPPED');
         }
-        const stored = await client.query(`SELECT ${columns.join(', ')}, revision FROM vehicle_latest_states WHERE jeepney_id = $1 FOR UPDATE`, [jeepneyId]);
-        const current = stored.rows[0];
+        const stored = await client.query(`SELECT ${columns.join(', ')}, revision, updated_at FROM vehicle_latest_states WHERE jeepney_id = $1 FOR UPDATE`, [jeepneyId]);
+        const durable = stored.rows[0];
+        let current = durable;
+        if (this.#adaptive) {
+            if (this.#recoveryRequired.has(jeepneyId)) throw new Error('Adaptive checkpoint tail recovery required');
+            const hot = this.#hot.get(jeepneyId);
+            if (hot && hot.writer_fence === lease.fence && hot.durableRevision === durable?.revision) current = hot;
+            else if (durable !== undefined) {
+                // Existing/fenced durable state might lack uncheckpointed fixes.
+                // Never silently resume compliance from it before tail replay.
+                this.#recoveryRequired.add(jeepneyId);
+                throw new Error('Adaptive checkpoint tail recovery required');
+            }
+        }
         // One DB clock reading after every lock (X4); all boundary comparisons stay in microsecond SQL time.
         const clockRow = await client.query(`WITH c AS (SELECT COALESCE($6::timestamptz, clock_timestamp()) AS now)
        SELECT c.now,
@@ -168,7 +295,9 @@ export class TrackingStateWriter {
             throw new LeaseLostError();
         const next = current === undefined ? blankState() : pick(current);
         const compliance = next;
-        const write = (disposition, reason = null) => this.persist(client, jeepneyId, current, next, lease, disposition, reason);
+        let durableEvent = false;
+        const write = (disposition, reason = null) => this.persist(client, jeepneyId, current, next, lease, disposition, reason,
+            context.effectiveRouteDirection?.direction.corridorM, durable, clock.now, durableEvent);
         if (mapping === null) {
             // Reconcile only: the mapping is gone, so no provider identity or point may remain.
             if (current !== undefined && next.mapping_id !== null) {
@@ -222,7 +351,7 @@ export class TrackingStateWriter {
             return item === null ? write('RECONCILED') : write('REJECTED', 'INELIGIBLE');
         }
         // Expiry is strictly DB now > fresh_until, normalized before the observation is classified.
-        if (next.location_status === 'FRESH' && clock.expired) {
+        if (next.location_status === 'FRESH' && (this.#adaptive && next.fresh_until instanceof Date ? clock.now > next.fresh_until : clock.expired)) {
             Object.assign(next, { location_status: 'STALE', location_reason: 'EXPIRED', motion_status: 'UNKNOWN' });
             expireCompliance(compliance, clock.now);
         }
@@ -299,6 +428,7 @@ export class TrackingStateWriter {
         else {
             resetCompliance(compliance, true, clock.now);
         }
+        durableEvent = transition !== null;
         const result = await write('APPLIED');
         if (transition !== null && corridor !== undefined) {
             // Same transaction as the revision; UNIQUE(jeepney_id, state_revision) makes a replay a no-op.
@@ -312,43 +442,70 @@ export class TrackingStateWriter {
         }
         return result;
     }
-    async persist(client, jeepneyId, current, next, lease, disposition, reason) {
+    async persist(client, jeepneyId, current, next, lease, disposition, reason, corridorM, durable, now, durableEvent) {
         const changed = current === undefined
             ? disposition === 'APPLIED'
             : columns.some((column) => column !== 'writer_fence' && !same(current[column], next[column]));
         if (!changed)
             return outcome(disposition, reason, false, current?.revision ?? null);
+        if (this.#adaptive) {
+            next.writer_fence = lease.fence;
+            const revision = String(BigInt(current?.revision ?? '0') + 1n);
+            const checkpoint = checkpointRequired(durable === undefined ? null :
+                {state: durable, acknowledgedAt: new Date(durable.updated_at).getTime()}, next, now.getTime(),
+                {hasDurableEvent: durableEvent});
+            if (!checkpoint) {
+                const tentative = outcome(disposition, reason, true, revision);
+                this.#pending.set(tentative, projectionOf(jeepneyId, next, lease, revision, corridorM));
+                this.#adaptivePending.set(tentative, {jeepneyId, state:{...next,revision,durableRevision:durable.revision}});
+                return tentative;
+            }
+        }
         const values = columns.map((column) => (column === 'writer_fence' ? lease.fence : next[column]));
-        const result = current === undefined
+        const expected = this.#adaptive ? durable : current;
+        const adaptiveRevision = this.#adaptive ? String(BigInt(current?.revision ?? '0') + 1n) : null;
+        const result = expected === undefined
             ? await client.query(`INSERT INTO vehicle_latest_states(jeepney_id, ${columns.join(', ')})
          VALUES ($1, ${columns.map((_, index) => `$${index + 2}`).join(', ')})
          ON CONFLICT (jeepney_id) DO NOTHING RETURNING revision`, [jeepneyId, ...values])
             : await client.query(`UPDATE vehicle_latest_states
          SET ${columns.map((column, index) => `${column} = $${index + 4}`).join(', ')},
-           revision = revision + 1, updated_at = clock_timestamp()
-         WHERE jeepney_id = $1 AND revision = $2 AND writer_fence <= $3 RETURNING revision`, [jeepneyId, current.revision, lease.fence, ...values]);
+           revision = ${this.#adaptive ? '$' + (columns.length + 4) : 'revision + 1'}, updated_at = clock_timestamp()
+         WHERE jeepney_id = $1 AND revision = $2 AND writer_fence <= $3 RETURNING revision`,
+                [jeepneyId, expected.revision, lease.fence, ...values, ...(this.#adaptive ? [adaptiveRevision] : [])]);
         const revision = result.rows[0]?.revision;
         if (revision === undefined) {
             // Under the advisory key and row lock only a newer fence can have moved an existing row.
-            if (current !== undefined)
+            if (expected !== undefined)
                 throw new LeaseLostError();
             throw new Error('Tracking state row was inserted outside the shared advisory key');
         }
-        return outcome(disposition, reason, true, revision);
+        const finalized = outcome(disposition, reason, true, revision);
+        if (this.#afterCommit) this.#pending.set(finalized, projectionOf(jeepneyId, next, lease, revision, corridorM));
+        if (this.#adaptive) this.#adaptivePending.set(finalized, {jeepneyId,state:{...next,revision,durableRevision:revision}});
+        return finalized;
     }
     /** Retries the whole transaction, never a statement, and acknowledges only after COMMIT. */
     async transaction(work) {
+        if (!this.#adaptive) return this.#transaction(work);
+        // Isolated adaptive candidate serializes whole observation + publish to
+        // prevent a later operation overtaking the private hot-state acknowledgement.
+        const run = this.#adaptiveQueue.then(() => this.#transaction(work));
+        this.#adaptiveQueue = run.catch(() => undefined);
+        return run;
+    }
+    async #transaction(work) {
         const deadline = this.#now() + deadlineMs;
         for (let attempt = 1;; attempt += 1) {
-            let failure;
+            let failure, value, committed = false;
             const client = await this.pool.connect();
             try {
                 await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
                 await client.query("SET LOCAL lock_timeout = '1s'");
                 await client.query("SET LOCAL statement_timeout = '5s'");
-                const value = await work(client);
+                value = await work(client);
                 await client.query('COMMIT');
-                return value;
+                committed = true;
             }
             catch (error) {
                 await client.query('ROLLBACK').catch(() => undefined);
@@ -356,6 +513,35 @@ export class TrackingStateWriter {
             }
             finally {
                 client.release();
+            }
+            if (committed) {
+                // Never emit uncommitted state or hold a DB connection across Redis I/O.
+                // A projection outage cannot roll back an already committed transition.
+                let adaptiveFailure = false;
+                for (const result of Array.isArray(value) ? value : [value]) {
+                    const projection = this.#pending.get(result);
+                    if (!projection) continue;
+                    this.#pending.delete(result);
+                    const adaptive = this.#adaptivePending.get(result);
+                    this.#adaptivePending.delete(result);
+                    try {
+                        const ack = await Promise.race([this.#afterCommit(projection), delay(2500, undefined, { ref: false }).then(() => { throw new Error('Projection timeout'); })]);
+                        if (adaptive) {
+                            if (ack !== 1) throw new Error('Adaptive live projection not acknowledged');
+                            this.#hot.set(adaptive.jeepneyId,adaptive.state);
+                            if(adaptive.recovered)this.#recoveryRequired.delete(adaptive.jeepneyId);
+                        }
+                    } catch {
+                        try { this.#projectionFailure?.(); } catch { /* logging cannot change committed result */ }
+                        if (adaptive) {
+                            this.#recoveryRequired.add(adaptive.jeepneyId);
+                            this.#hot.delete(adaptive.jeepneyId);
+                            adaptiveFailure = true;
+                        }
+                    }
+                }
+                if (adaptiveFailure) throw new Error('Adaptive checkpoint tail recovery required');
+                return value;
             }
             const wait = 50 + Math.floor(this.#random() * 150);
             if (!isTransient(failure) || attempt >= maxAttempts || this.#now() + wait >= deadline)

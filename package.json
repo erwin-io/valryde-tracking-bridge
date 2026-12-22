@@ -15,7 +15,9 @@
   },
   "dependencies": {
     "dotenv": "18.0.0",
-    "pg": "8.23.1"
+    "h3-js": "4.5.0",
+    "pg": "8.23.1",
+    "redis": "6.4.0"
   },
   "devDependencies": {
     "vitest": "5.0.5"

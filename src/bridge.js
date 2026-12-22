@@ -2,6 +2,8 @@ import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
+import { createClient } from 'redis';
+import { createLiveProjection, validateRedisUrl } from './tracking/live-projection.js';
 import { TrackingContextService } from './services/tracking-context-service.js';
 import { TransitService } from './services/transit-service.js';
 import { loadBridgeConfig } from './tracking/bridge-config.js';
@@ -29,6 +31,8 @@ async function main() {
     });
     let pool;
     let persistence;
+    let liveClient;
+    const traccarClient=new TraccarClient(config.traccar);
     if (config.persistence !== null) {
         pool = new pg.Pool({
             connectionString: config.persistence.databaseUrl,
@@ -38,13 +42,33 @@ async function main() {
             application_name: 'valryde-tracking-bridge',
             options: `-c search_path=${config.persistence.databaseSchema},public`,
         });
-        const writer = new TrackingStateWriter(pool, new TrackingContextService(new TransitService(pool)));
+        const redisUrl=process.env.BRIDGE_REDIS_URL?.trim();
+        if (redisUrl) {
+            liveClient=createClient({url:validateRedisUrl(redisUrl),disableOfflineQueue:true,
+                socket:{connectTimeout:2000,reconnectStrategy:retries=>Math.min(1000*2**Math.min(retries,4),16000)}});
+            liveClient.on('error',()=>log('Optional live projection unavailable'));
+            void liveClient.connect().catch(()=>log('Optional live projection connection failed'));
+        }
+        const adaptiveTest=process.env.BRIDGE_ADAPTIVE_TEST_ONLY==='yes';
+        if(adaptiveTest) {
+            const db=new URL(config.persistence.databaseUrl), provider=new URL(config.traccar.baseUrl), cache=new URL(redisUrl??'http://invalid');
+            if(process.env.NODE_ENV!=='test'||db.hostname!=='127.0.0.1'||db.pathname!=='/valryde_test'||
+              provider.hostname!=='127.0.0.1'||cache.hostname!=='127.0.0.1'||!liveClient)
+                throw new Error('Adaptive checkpoint candidate is restricted to disposable loopback tests');
+        }
+        const writer = new TrackingStateWriter(pool, new TrackingContextService(new TransitService(pool)),
+            liveClient ? {afterCommit:createLiveProjection(liveClient),projectionFailure:()=>log('Optional live projection publish failed'),adaptiveCheckpoint:adaptiveTest} : {});
         persistence = new TrackingPersistence(writer, new TrackingLeaseService(pool), {
             ownerId: randomUUID(), log, lanes: config.writeLanes, phase: () => bridge.state,
+            ...(adaptiveTest ? {recoverAdaptive:async (recovery,device)=>{
+                const [history,events]=await Promise.all([traccarClient.history(device.id,recovery.range),
+                    traccarClient.events(device.id,recovery.range)]);
+                return {history,allowHistoricalEvents:true,providerEvents:events.filter(event=>Date.parse(event.eventTime)>Date.parse(recovery.anchorAt))};
+            }}:{})
         });
         sink = persistence.sink;
     }
-    const bridge = new TrackingBridge(config, { client: new TraccarClient(config.traccar), log, sink });
+    const bridge = new TrackingBridge(config, { client: traccarClient, log, sink });
     let health;
     try {
         if (persistence !== undefined) {
@@ -58,6 +82,7 @@ async function main() {
     } catch (error) {
         await persistence?.stop();
         await pool?.end();
+        liveClient?.destroy();
         throw error;
     }
     let stopping = false;
@@ -67,7 +92,7 @@ async function main() {
         stopping = true;
         log('Shutting down', { signal });
         const drained = await Promise.race([
-            bridge.stop().then(async () => { await persistence?.stop(); await pool?.end(); return true; }),
+            bridge.stop().then(async () => { await persistence?.stop(); await pool?.end(); liveClient?.destroy(); return true; }),
             delay(config.shutdownTimeoutMs, false),
         ]);
         health?.close();

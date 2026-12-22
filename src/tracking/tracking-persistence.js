@@ -41,6 +41,25 @@ export class TrackingPersistence {
         if (lease === null)
             throw new LeaseLostError();
         const receivedAt = new Date(this.#now()).toISOString();
+        // Recover bounded authenticated Traccar raw tail before an adaptive
+        // replacement lease exposes its latest position. Default writer unchanged.
+        if(batch.reconciliation&&this.#options.recoverAdaptive){
+            for(const device of batch.devices){
+                const recovery=await this.#writer.adaptiveRecoveryRequest(device.uniqueId,lease);
+                if(recovery===null)continue;
+                const latest=[...batch.positions,...batch.invalidPositions].find(position=>position.uniqueId===device.uniqueId);
+                if(!latest||String(recovery.deviceId)!==String(device.id))throw new Error('Adaptive latest provider position unavailable');
+                try {
+                    const raw=await this.#options.recoverAdaptive(recovery,device);
+                    await this.#writer.recoverAdaptiveRoutine(device.uniqueId,lease,{...raw,
+                        latestPositionId:latest.positionId,deviceStatus:device.status.toUpperCase()});
+                } catch(error) {
+                    this.#log('Adaptive checkpoint reconciliation unavailable',
+                        {reason:error instanceof Error && /^(Adaptive|Checkpoint|Traccar|Gap|Unverified|Ambiguous)/.test(error.message) ? error.message : 'RECOVERY_FAILED'});
+                    throw error;
+                }
+            }
+        }
         // Connectivity first, in arrival order; ordered in the DB by Traccar lastUpdate, never by fixes.
         for (const device of batch.devices) {
             this.#statusSequence += 1n;
