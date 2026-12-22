@@ -197,7 +197,7 @@ try {
     }
     if (-not $NodeExe) { $NodeExe = (Get-Command node -ErrorAction Stop).Source }
     $NodeExe = (Resolve-Path -LiteralPath $NodeExe).Path
-    if ((Invoke-Checked $NodeExe @('-p','process.versions.node.split(".")[0]')) -ne '24') { throw 'Use Node 24.' }
+    if ((Invoke-Checked $NodeExe @('--version')) -notmatch '^v24\.') { throw 'Use Node 24.' }
     Invoke-Checked git @('check-ignore','--quiet','--','.env')
     $script:healthPort = Get-BridgePort
     if ($Action -eq 'Validate') { Write-Host "Preflight passed, loopback health port $script:healthPort"; return }
