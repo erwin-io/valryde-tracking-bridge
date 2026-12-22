@@ -8,16 +8,16 @@ Manage the durable VALRYDE Bridge Windows service from this existing checkout.
 .EXAMPLE
 .\scripts\deployment\Manage-BridgeService.ps1 -Action Update -NssmExe C:\Tools\nssm\nssm.exe
 .DESCRIPTION
-Run Install/Start/Restart/Update elevated. A trusted NSSM binary and Node 24 must
+Run Install/Start/Restart/Update/Deploy/Uninstall elevated. A trusted NSSM binary and Node 24 must
 already exist. This script never downloads service software or copies the repo.
-Populate the ignored .env first. Update fetches only main and fast-forwards;
+Populate the ignored .env first unless uninstalling. Deploy removes and recreates the service registration after code validation. Update fetches only main and fast-forwards;
 -Revision can pin a fully reviewed main SHA. The Windows NetworkService identity needs
 read/execute access to Node, the checkout and .env, but not write access.
 The worker writes to the VALRYDE DB; test on the isolated development target first.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Validate','Install','Start','Restart','Update','Status')]
+    [ValidateSet('Validate','Install','Start','Restart','Update','Deploy','Uninstall','Status')]
     [string] $Action = 'Status',
     [string] $NssmExe,
     [string] $NodeExe,
@@ -98,6 +98,7 @@ function Wait-BridgeHealth {
     throw 'Bridge health did not become ready; inspect the service log without exposing credentials.'
 }
 function Assert-ServiceConfiguration {
+    param([switch]$WithoutNode)
     $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'" -ErrorAction Stop
     if ($null -eq $service -or $service.PathName.Trim('"') -ne $NssmExe) {
         throw 'Existing service is not managed by the supplied NSSM executable; refusing to overwrite it.'
@@ -105,7 +106,8 @@ function Assert-ServiceConfiguration {
     $application = @(Invoke-Checked $NssmExe @('get',$serviceName,'Application'))
     $directory = @(Invoke-Checked $NssmExe @('get',$serviceName,'AppDirectory'))
     $arguments = @(Invoke-Checked $NssmExe @('get',$serviceName,'AppParameters'))
-    if ($application.Count -ne 1 -or $application[0] -ne $NodeExe -or
+    if ($application.Count -ne 1 -or (-not $WithoutNode -and $application[0] -ne $NodeExe) -or
+        ($WithoutNode -and [IO.Path]::GetFileName($application[0]) -ne 'node.exe') -or
         $directory.Count -ne 1 -or $directory[0] -ne $checkout -or
         $arguments.Count -ne 1 -or $arguments[0] -ne 'src/bridge.js') {
         throw 'Existing service does not use this exact checkout/Node executable; refusing to overwrite it.'
@@ -117,6 +119,45 @@ function Stop-Bridge {
         Stop-Service -Name $serviceName -ErrorAction Stop
         $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(140))
     }
+}
+function Remove-BridgeService {
+    Assert-ServiceConfiguration -WithoutNode
+    Stop-Bridge
+    Invoke-Checked $NssmExe @('remove',$serviceName,'confirm')
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        if (-not (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) {
+            Write-Host 'Bridge Windows service removed. Checkout, .env, logs and databases preserved.'
+            return
+        }
+        Start-Sleep -Seconds 1
+    }
+    throw 'Windows still reports the service registration. Close Services MMC or wait for service handles to close before reinstalling.'
+}
+function Register-BridgeService {
+    $dedicatedRoot = Join-Path $env:ProgramData 'VALRYDE'
+    $dedicatedWrapper = Join-Path $dedicatedRoot 'tools\nssm\nssm.exe'
+    if ($NssmExe -eq $dedicatedWrapper) {
+        foreach ($path in @($dedicatedRoot,(Join-Path $dedicatedRoot 'tools'),(Split-Path $NssmExe),$NssmExe)) {
+            Invoke-Checked icacls @($path,'/grant','*S-1-5-20:(RX)')
+        }
+    }
+    Invoke-Checked icacls @((Join-Path $checkout '.env'),'/grant','*S-1-5-20:R')
+    Invoke-Checked $NssmExe @('install',$serviceName,$NodeExe)
+    Invoke-Checked $NssmExe @('set',$serviceName,'Start','SERVICE_DEMAND_START')
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppDirectory',$checkout)
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppParameters','src/bridge.js')
+    Invoke-Checked $NssmExe @('set',$serviceName,'ObjectName','NT AUTHORITY\NetworkService')
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppStopMethodConsole','120000')
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppStopMethodSkip','6')
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppExit','Default','Restart')
+    $logDirectory = Join-Path $checkout 'logs'
+    [void](New-Item -ItemType Directory -Path $logDirectory -Force)
+    Invoke-Checked icacls @($logDirectory,'/grant','*S-1-5-20:(OI)(CI)M')
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppStdout',(Join-Path $logDirectory 'bridge.stdout.log'))
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppStderr',(Join-Path $logDirectory 'bridge.stderr.log'))
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppRotateFiles','1')
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppRotateOnline','1')
+    Invoke-Checked $NssmExe @('set',$serviceName,'AppRotateBytes','10485760')
 }
 function Start-Bridge {
     Start-Service -Name $serviceName -ErrorAction Stop
@@ -141,6 +182,19 @@ try {
     if (-not (Test-Path '.git') -or -not (Test-Path 'src/bridge.js')) { throw 'Run from the original Bridge repository.' }
     if ($Action -eq 'Status') { Get-Service -Name $serviceName -ErrorAction Stop; return }
     if ((Invoke-Checked git @('branch','--show-current')) -ne 'main') { throw 'Switch to main first.' }
+    if ($Action -eq 'Uninstall') {
+        $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run the service operation elevated.' }
+        if (-not (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) { Write-Host 'Bridge service is not installed.'; return }
+        if (-not $NssmExe) {
+            $installedWrapper = Join-Path $env:ProgramData 'VALRYDE\tools\nssm\nssm.exe'
+            if (Test-Path -LiteralPath $installedWrapper -PathType Leaf) { $NssmExe = $installedWrapper }
+            else { $NssmExe = (Get-Command nssm.exe -ErrorAction Stop).Source }
+        }
+        $NssmExe = (Resolve-Path -LiteralPath $NssmExe).Path
+        Remove-BridgeService
+        return
+    }
     if (-not $NodeExe) { $NodeExe = (Get-Command node -ErrorAction Stop).Source }
     $NodeExe = (Resolve-Path -LiteralPath $NodeExe).Path
     if ((Invoke-Checked $NodeExe @('-p','process.versions.node.split(".")[0]')) -ne '24') { throw 'Use Node 24.' }
@@ -161,31 +215,18 @@ try {
         } else {
             Assert-Clean
             Install-Dependencies
-            Invoke-Checked $NssmExe @('install',$serviceName,$NodeExe)
-            Invoke-Checked $NssmExe @('set',$serviceName,'Start','SERVICE_DEMAND_START')
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppDirectory',$checkout)
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppParameters','src/bridge.js')
-            Invoke-Checked $NssmExe @('set',$serviceName,'ObjectName','NT AUTHORITY\NetworkService')
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppStopMethodConsole','120000')
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppStopMethodSkip','6')
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppExit','Default','Restart')
-            $logDirectory = Join-Path $checkout 'logs'
-            [void](New-Item -ItemType Directory -Path $logDirectory -Force)
-            Invoke-Checked icacls @($logDirectory,'/grant','*S-1-5-20:(OI)(CI)M')
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppStdout',(Join-Path $logDirectory 'bridge.stdout.log'))
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppStderr',(Join-Path $logDirectory 'bridge.stderr.log'))
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppRotateFiles','1')
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppRotateOnline','1')
-            Invoke-Checked $NssmExe @('set',$serviceName,'AppRotateBytes','10485760')
+            Register-BridgeService
         }
         Start-Bridge
         Set-Service -Name $serviceName -StartupType Automatic
         return
     }
-    Assert-ServiceConfiguration
+    $hasService = [bool](Get-Service -Name $serviceName -ErrorAction SilentlyContinue)
+    if ($hasService) { Assert-ServiceConfiguration }
+    elseif ($Action -ne 'Deploy') { throw 'Bridge service is not installed. Use Install or Deploy.' }
     if ($Action -eq 'Start') { Start-Bridge; return }
     if ($Action -eq 'Restart') { Stop-Bridge; Start-Bridge; return }
-    if ($Action -eq 'Update') {
+    if ($Action -in @('Update','Deploy')) {
         Assert-Clean
         Invoke-Checked git @('fetch','origin','main')
         if (-not $Revision) { $Revision = Invoke-Checked git @('rev-parse','origin/main') }
@@ -194,15 +235,20 @@ try {
         $old = Invoke-Checked git @('rev-parse','HEAD')
         Invoke-Checked git @('merge-base','--is-ancestor',$old,$Revision)
         if ((Invoke-Checked git @('branch','--show-current')) -ne 'main') { throw 'Switch to clean main first.' }
-        Stop-Bridge
+        if ($hasService) { Stop-Bridge }
         try {
             Invoke-Checked git @('merge','--ff-only',$Revision)
             Install-Dependencies
             $script:healthPort = Get-BridgePort
+            if ($Action -eq 'Deploy') {
+                if ($hasService) { Remove-BridgeService }
+                Register-BridgeService
+            }
             Start-Bridge
+            Set-Service -Name $serviceName -StartupType Automatic
             Write-Host "Bridge ready at $(Invoke-Checked git @('rev-parse','HEAD'))"
         } catch {
-            Stop-Bridge
+            if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { Assert-ServiceConfiguration; Stop-Bridge }
             Assert-Clean
             # Rewind only our own fast-forward, in the clean original main checkout.
             if ((Invoke-Checked git @('branch','--show-current')) -ne 'main') { throw 'Unexpected branch; manual rollback required.' }
@@ -210,7 +256,11 @@ try {
             Invoke-Checked git @('reset','--keep',$old)
             Install-Dependencies
             $script:healthPort = Get-BridgePort
-            Start-Bridge
+            if ($hasService) {
+                if (-not (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) { Register-BridgeService }
+                Start-Bridge
+                Set-Service -Name $serviceName -StartupType Automatic
+            } elseif (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { Remove-BridgeService }
             throw 'Update failed; previous version restored on local main. Inspect before updating; never force-push this rollback.'
         }
     }

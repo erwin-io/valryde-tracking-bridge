@@ -47,7 +47,7 @@ jobs:
       - run: npm test
 
   windows-service-script:
-    name: Check Windows service lifecycle script (no service mutations)
+    name: Validate Windows service lifecycle on disposable runner
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
@@ -83,4 +83,37 @@ jobs:
             if (-not $denied) { throw 'Test-only worker was accepted as a durable service' }
           } finally {
             Remove-Item -LiteralPath '.env' -Force -ErrorAction SilentlyContinue
+          }
+      - name: Verify actual NSSM service removal on disposable Windows runner (never starts worker)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wrapper = (Resolve-Path 'scripts/deployment/Uninstall-BridgeService.ps1').Path
+          $tokens = $null; $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($wrapper,[ref]$tokens,[ref]$parseErrors)
+          if ($parseErrors.Count) { throw 'Uninstall wrapper parser failed' }
+          if (Get-Service valryde-tracking-bridge -ErrorAction SilentlyContinue) { throw 'Unexpected existing Bridge service on runner' }
+          & $wrapper
+          $work = Join-Path $env:RUNNER_TEMP 'valryde-nssm'
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          $archive = Join-Path $work 'nssm.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://nssm.cc/ci/nssm-2.24-101-g897c7ad.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '99f5045fffbffb745d67fe3a065a953c4a3d9c253b868892d9b685b0ee7d07b8') { throw 'NSSM archive hash mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $work
+          $exe = (Get-ChildItem -LiteralPath $work -Recurse -File -Filter nssm.exe | Where-Object {$_.Directory.Name -eq 'win64'}).FullName
+          if (-not $exe) { throw 'NSSM missing' }
+          $node = (Get-Command node.exe).Source
+          try {
+            & $exe install valryde-tracking-bridge $node
+            if ($LASTEXITCODE) { throw 'NSSM registration failed' }
+            & $exe set valryde-tracking-bridge Start SERVICE_DEMAND_START
+            & $exe set valryde-tracking-bridge AppDirectory (Get-Location).Path
+            & $exe set valryde-tracking-bridge AppParameters src/bridge.js
+            if ((Get-Service valryde-tracking-bridge).Status -ne 'Stopped') { throw 'Test service must never start' }
+            & $wrapper -NssmExe $exe
+            if (Get-Service valryde-tracking-bridge -ErrorAction SilentlyContinue) { throw 'Test service was not removed' }
+            & $wrapper -NssmExe $exe
+            if (-not (Test-Path 'src/bridge.js')) { throw 'Source was removed' }
+          } finally {
+            if (Get-Service valryde-tracking-bridge -ErrorAction SilentlyContinue) { & $exe remove valryde-tracking-bridge confirm }
           }

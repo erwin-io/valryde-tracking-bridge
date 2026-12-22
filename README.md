@@ -127,3 +127,14 @@ the script stops it and switches to the previous commit on the same local main c
 only if the working tree is still clean and the current revision is the one
 this update attempted. It reinstalls dependencies and verifies rollback
 health. Review the failure before updating again; never force-push rollback. Linux/Vultr and private Redis provisioning are deferred.
+
+### Clean deploy and uninstall (Windows)
+
+From the existing repo in an elevated PowerShell session, use:
+
+```powershell
+.\scripts\deployment\Manage-BridgeService.ps1 -Action Deploy
+.\scripts\deployment\Uninstall-BridgeService.ps1
+```
+
+Deploy fetches and fast-forwards main, installs dependencies and runs safe tests, then recreates the Windows service (or installs it if absent), verifies durable health, and sets Automatic startup. It never deletes or copies the checkout, .env, logs, local Redis, Traccar or databases. A failed update restores the previous tracked-clean local main when safe; no push. Uninstall only stops and removes the exact matching service registration, works without valid app credentials, and is safe to repeat when the service is absent. The trusted NSSM wrapper stays installed for subsequent deployments. Never run Uninstall merely to verify an active deployment; use Status instead.
