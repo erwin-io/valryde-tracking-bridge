@@ -45,3 +45,42 @@ jobs:
         run: JWT_SECRET="$(openssl rand -hex 32)" npm --prefix schema-source run db:migrate
       - run: npm ci
       - run: npm test
+
+  windows-service-script:
+    name: Check Windows service lifecycle script (no service mutations)
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24.x'
+      - name: PowerShell parser and actual offline validation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tokens = $null
+          $parseErrors = $null
+          $script = (Resolve-Path 'scripts/deployment/Manage-BridgeService.ps1').Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count) { throw ($parseErrors.Message -join '; ') }
+          if (Test-Path '.env') { throw 'Unexpected environment file on CI runner' }
+          try {
+            @(
+              'TRACCAR_BASE_URL=http://127.0.0.1:8082'
+              'TRACCAR_EMAIL=fixture@valryde.test'
+              'TRACCAR_PASSWORD=synthetic-only'
+              'BRIDGE_HEALTH_PORT=8091'
+              'VALRYDE_DATABASE_URL=postgresql://fixture@127.0.0.1:5432/valryde_test'
+              'DATABASE_SSL=false'
+            ) | Set-Content -Encoding Ascii -LiteralPath '.env'
+            & $script -Action Validate
+            Add-Content -Encoding Ascii -LiteralPath '.env' 'BRIDGE_ADAPTIVE_TEST_ONLY=yes'
+            $denied = $false
+            try { & $script -Action Validate } catch { $denied = $true }
+            if (-not $denied) { throw 'Test-only worker was accepted as a durable service' }
+          } finally {
+            Remove-Item -LiteralPath '.env' -Force -ErrorAction SilentlyContinue
+          }

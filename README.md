@@ -91,3 +91,39 @@ routine restart and follow-up real fix pass. Historical compliance transitions
 with verified inputs are written atomically with the recovered checkpoint;
 conflicting or unverifiable history/status remains fail-closed. Production
 release, long outage recovery and complete scenario/load parity are not proven.
+
+### Windows development service (existing checkout)
+
+Run from the existing Bridge checkout, not a second runtime folder. Install
+Node 24 and supply a trusted existing NSSM executable (the script never
+downloads or installs a wrapper). Fill the ignored `.env` first with a
+dedicated read-only Traccar account and the intended VALRYDE database
+writer connection. The Traccar database is not the VALRYDE database.
+
+```powershell
+.\scripts\deployment\Manage-BridgeService.ps1 -Action Validate
+# Elevated PowerShell, install once (use your actual trusted NSSM path):
+.\scripts\deployment\Manage-BridgeService.ps1 -Action Install -NssmExe C:\Tools\nssm\nssm.exe
+# Thereafter, fetch/fast-forward main, install dependencies, test and restart:
+.\scripts\deployment\Manage-BridgeService.ps1 -Action Update -NssmExe C:\Tools\nssm\nssm.exe
+# Restart the same checkout without fetching:
+.\scripts\deployment\Manage-BridgeService.ps1 -Action Restart -NssmExe C:\Tools\nssm\nssm.exe
+```
+
+The service runs Node directly from the checkout, uses Automatic startup
+after health passes, and does not duplicate Traccar or PostgreSQL. Its
+NetworkService identity needs read/execute access to the checkout, Node,
+and the protected `.env` (grant only required access, especially to the
+secret file). Keep `.env` and logs out of Git. Logs are written in ignored
+`logs/` and rotated. Validate is offline; service actions additionally
+make an authenticated read-only Traccar request before startup. Health
+requires durable RUNNING state plus the actual writer lease, not just an
+open port. No service operation applies a database migration or enables
+test-only adaptive checkpoint mode.
+
+Update refuses a dirty checkout, requires a fast-forward from main, and
+tests using no shared database or Redis URL. If a new release fails readiness,
+the script stops it and switches to the previous commit on the same local main checkout using `git reset --keep`
+only if the working tree is still clean and the current revision is the one
+this update attempted. It reinstalls dependencies and verifies rollback
+health. Review the failure before updating again; never force-push rollback. Linux/Vultr and private Redis provisioning are deferred.
