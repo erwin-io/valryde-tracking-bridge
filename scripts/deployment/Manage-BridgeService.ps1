@@ -128,12 +128,11 @@ function Install-Dependencies {
     $lastTestDb = [Environment]::GetEnvironmentVariable('TEST_DATABASE_URL','Process')
     $lastTestRedis = [Environment]::GetEnvironmentVariable('TEST_REDIS_URL','Process')
     try {
-        [Environment]::SetEnvironmentVariable('TEST_DATABASE_URL',$null,'Process')
-        [Environment]::SetEnvironmentVariable('TEST_REDIS_URL',$null,'Process')
+        Remove-Item Env:TEST_DATABASE_URL,Env:TEST_REDIS_URL -ErrorAction SilentlyContinue
         Invoke-Checked npm.cmd @('test')
     } finally {
-        [Environment]::SetEnvironmentVariable('TEST_DATABASE_URL',$lastTestDb,'Process')
-        [Environment]::SetEnvironmentVariable('TEST_REDIS_URL',$lastTestRedis,'Process')
+        if ($null -eq $lastTestDb) { Remove-Item Env:TEST_DATABASE_URL -ErrorAction SilentlyContinue } else { $env:TEST_DATABASE_URL = $lastTestDb }
+        if ($null -eq $lastTestRedis) { Remove-Item Env:TEST_REDIS_URL -ErrorAction SilentlyContinue } else { $env:TEST_REDIS_URL = $lastTestRedis }
     }
 }
 
@@ -150,7 +149,11 @@ try {
     if ($Action -eq 'Validate') { Write-Host "Preflight passed, loopback health port $script:healthPort"; return }
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run the service operation elevated.' }
-    if (-not $NssmExe) { $NssmExe = (Get-Command nssm.exe -ErrorAction Stop).Source }
+    if (-not $NssmExe) {
+        $installedWrapper = Join-Path $env:ProgramData 'VALRYDE\tools\nssm\nssm.exe'
+        if (Test-Path -LiteralPath $installedWrapper -PathType Leaf) { $NssmExe = $installedWrapper }
+        else { $NssmExe = (Get-Command nssm.exe -ErrorAction Stop).Source }
+    }
     $NssmExe = (Resolve-Path -LiteralPath $NssmExe).Path
     if ($Action -eq 'Install') {
         if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
