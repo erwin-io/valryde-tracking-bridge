@@ -133,6 +133,38 @@ describe('Stage 13b B4 durable persistence supervisor', () => {
         await f.persistence.stop();
         expect(f.leases.release).toHaveBeenCalledTimes(1);
     });
+    it('reconciles one stale tracker gap without preventing other tracker writes; new fence must reconcile',async()=>{
+        const f=setup();
+        f.writer.adaptiveRecoveryRequest=vi.fn(async unique=>unique==='stale'?{reset:true}:null);
+        f.writer.resetAdaptiveForReconciliation=vi.fn(async()=>({...applied,durableCheckpoint:true}));
+        const persistence=new TrackingPersistence(f.writer,f.leases,{ownerId:'owner-1',recoverAdaptive:async()=>{throw Error('unexpected recovery');},phase:()=> 'RUNNING'});
+        try{
+            await persistence.start();
+            expect(persistence.health()).toMatchObject({checkpointMode:'adaptive',recoveryReady:false});
+            await expect(persistence.sink(batch([position(1,0)]))).rejects.toBeInstanceOf(LeaseLostError);
+            const devices=[{id:7,uniqueId:'stale',status:'offline'},{id:8,uniqueId:'ready',status:'online'}];
+            await persistence.sink({...batch([{...position(2,0),deviceId:8,uniqueId:'ready'}]),devices,reconciliation:true});
+            expect(f.writer.resetAdaptiveForReconciliation).toHaveBeenCalledWith('stale',{ownerId:'owner-1',fence:'1'});
+            expect(f.writer.apply).toHaveBeenCalledTimes(1);
+            expect(persistence.health()).toMatchObject({recoveryReady:true,recoveryGaps:1,checkpointCommits:1});
+            f.leases.heartbeat.mockResolvedValueOnce(false);
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(persistence.health()).toMatchObject({recoveryReady:false,fence:'2'});
+            await expect(persistence.sink(batch([position(3,0)]))).rejects.toBeInstanceOf(LeaseLostError);
+            f.writer.adaptiveRecoveryRequest.mockRejectedValueOnce(Error('DB unavailable'));
+            await expect(persistence.sink({...batch([]),devices,reconciliation:true})).rejects.toThrow('DB unavailable');
+            expect(persistence.health()).toMatchObject({leaseHeld:false,recoveryReady:false,lastError:'RECOVERY_FAILED'});
+        }finally{await persistence.stop();}
+    });
+    it('requires Redis for explicit deployment checkpoint mode and preserves legacy compatibility',()=>{
+        const env={TRACCAR_BASE_URL:'http://127.0.0.1:8082',TRACCAR_EMAIL:'bridge@example.test',TRACCAR_PASSWORD:'x',
+          VALRYDE_DATABASE_URL:'postgres://bridge@localhost/valryde'};
+        expect(loadBridgeConfig(env).checkpointMode).toBe('every-fix');
+        expect(()=>loadBridgeConfig({...env,BRIDGE_CHECKPOINT_MODE:'adaptive'})).toThrow('require durable mode and Redis');
+        expect(()=>loadBridgeConfig({...env,BRIDGE_CHECKPOINT_MODE:'typo'})).toThrow('must be every-fix or adaptive');
+        expect(loadBridgeConfig({...env,BRIDGE_CHECKPOINT_MODE:'adaptive',BRIDGE_REDIS_URL:'redis://127.0.0.1:16479'}).checkpointMode).toBe('adaptive');
+        expect(()=>loadBridgeConfig({...env,BRIDGE_CHECKPOINT_MODE:'adaptive',BRIDGE_REDIS_URL:'redis://remote.invalid:6379'})).toThrow('verified TLS');
+    });
     it('requires VALRYDE Postgres normally and skips it only for diagnostics', () => {
         const env = { TRACCAR_BASE_URL: 'http://127.0.0.1:8082', TRACCAR_EMAIL: 'bridge@example.test', TRACCAR_PASSWORD: 'x' };
         const db = { VALRYDE_DATABASE_URL: 'postgres://bridge@localhost/valryde' };

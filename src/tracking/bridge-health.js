@@ -13,7 +13,7 @@ export async function startHealthServer(bridge, port, persistence, { diagnostic 
         }
         const health = bridge.health();
         const persistenceHealth = persistence?.health();
-        const ready = health.state === 'RUNNING' && (persistenceHealth?.leaseHeld ?? true);
+        const ready = health.state === 'RUNNING' && (persistenceHealth?.leaseHeld ?? true) && (persistenceHealth?.recoveryReady ?? true);
         response.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
             .end(JSON.stringify({ ...health, mode: diagnostic ? 'diagnostic' : 'durable', ...(persistenceHealth === undefined ? {} : { persistence: persistenceHealth }) }));
     });

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { lockTrackingContexts } from '../db/tracking-context.js';
 import { applyQualifyingFix, expireCompliance, resetCompliance, } from './route-compliance.js';
-import { replayValidatedTail, selectCheckpointTail } from './checkpoint-tail.js';
+import { AdaptiveRecoveryUnavailableError, replayValidatedTail, selectCheckpointTail } from './checkpoint-tail.js';
 import { checkpointRequired } from './checkpoint-policy.js';
 import { projectionOf } from './live-projection.js';
 import { LeaseLostError } from './tracking-lease.js';
@@ -56,8 +56,7 @@ export class TrackingStateWriter {
         this.#databaseNow = dependencies.databaseNow;
         this.#afterCommit = dependencies.afterCommit;
         this.#projectionFailure = dependencies.projectionFailure;
-        // Experimental injected test-only mode; not exposed through runtime
-        // config until the persisted tail recovery and reader cutover pass.
+        // Explicit reduced-checkpoint mode requires an acknowledged Redis projection.
         this.#adaptive = dependencies.adaptiveCheckpoint === true;
         if (this.#adaptive && !this.#afterCommit) throw new Error('Adaptive checkpoint mode requires acknowledged live store writes');
     }
@@ -83,12 +82,12 @@ export class TrackingStateWriter {
         if(!this.#recoveryRequired.has(row.jeepney_id)&&hot?.writer_fence===lease.fence&&hot.durableRevision===row.revision)return null;
         const now=Date.now();
         if(!(row.fix_time instanceof Date)||now-row.fix_time.getTime()>120_000||row.fix_time>new Date(now))
-            throw new Error('Adaptive checkpoint recovery time window unavailable');
+            return {reset:true};
         return {deviceId:row.traccar_device_id,anchorAt:row.updated_at.toISOString(),
             range:{from:new Date(+row.fix_time-1000).toISOString(),to:new Date(now).toISOString()}};
     }
     /**
-     * Experimental anchored recovery of a routine, unambiguous Traccar tail.
+     * Anchored recovery of a routine, unambiguous Traccar tail.
      * The caller must retrieve complete raw history and current device status
      * from the authenticated provider while the new lease is RECONCILING.
      * If a historical transition or missing anchor is found, fail closed;
@@ -97,32 +96,32 @@ export class TrackingStateWriter {
     async recoverAdaptiveRoutine(uniqueId, lease, { history, latestPositionId, deviceStatus, providerEvents, allowHistoricalEvents=false }) {
         if (!this.#adaptive) throw new Error('Adaptive recovery only exists in the isolated candidate');
         if (!Array.isArray(providerEvents) || providerEvents.length !== 0) {
-            throw new Error('Adaptive tail contains unverified provider events');
+            throw new AdaptiveRecoveryUnavailableError('Adaptive tail contains unverified provider events');
         }
         const found=await this.pool.query('SELECT jeepney_id FROM traccar_device_mappings WHERE traccar_unique_id=$1',[uniqueId]);
         const jeepneyId=found.rows[0]?.jeepney_id;
-        if(jeepneyId===undefined)throw new Error('Adaptive mapping no longer exists');
+        if(jeepneyId===undefined)throw new AdaptiveRecoveryUnavailableError('Adaptive mapping no longer exists');
         return this.transaction(async client=>{
             await this.requireLease(client,lease);
             await lockTrackingContexts(client,[jeepneyId]);
             const context=await this.contexts.resolve(jeepneyId,client), mapping=context.mapping;
             const direction=context.effectiveRouteDirection?.direction;
             if(!mapping||mapping.traccarUniqueId!==uniqueId||!context.telemetryEligible||
-               context.routeUsability!=='USABLE'||!direction)throw new Error('Adaptive recovery context changed');
+               context.routeUsability!=='USABLE'||!direction)throw new AdaptiveRecoveryUnavailableError('Adaptive recovery context changed');
             const saved=await client.query(`SELECT ${columns.join(', ')},revision,updated_at
               FROM vehicle_latest_states WHERE jeepney_id=$1 FOR UPDATE`,[jeepneyId]);
             const durable=saved.rows[0];
             if(!durable||durable.tracker_status!==deviceStatus||deviceStatus!=='ONLINE'||
-               durable.route_direction_id!==direction.id)throw new Error('Adaptive recovery status or route changed');
+               durable.route_direction_id!==direction.id)throw new AdaptiveRecoveryUnavailableError('Adaptive recovery status or route changed');
             const mappingFingerprint=sha256([mapping.mappingId,mapping.mappedAt.toISOString(),mapping.gpsDeviceId,
                 mapping.gpsSetupRequestId,mapping.traccarUniqueId]);
             const contextFingerprint=sha256(contextIdentity(context,mappingFingerprint));
             if(durable.context_fingerprint!==contextFingerprint||durable.mapping_fingerprint!==mappingFingerprint)
-                throw new Error('Adaptive recovery generation changed');
+                throw new AdaptiveRecoveryUnavailableError('Adaptive recovery generation changed');
             const tail=selectCheckpointTail(durable,history,{deviceId:durable.traccar_device_id,
                 contextVersion:context.contextVersion,mappingFingerprint});
             if(String(tail.at(-1)?.id??durable.traccar_position_id)!==String(latestPositionId))
-                throw new Error('Adaptive tail does not cover provider latest position');
+                throw new AdaptiveRecoveryUnavailableError('Adaptive tail does not cover provider latest position');
             const replay=await replayValidatedTail(durable,tail,async position=>{
                 const result=await client.query(`SELECT ST_Distance(point.g,rd.geometry::geography,true) AS distance_m,
                   ST_DWithin(point.g,rd.geometry::geography,rd.corridor_m,true) AS inside,rd.corridor_m
@@ -133,7 +132,7 @@ export class TrackingStateWriter {
             const recovered=replay.next;
             await this.requireLease(client,lease);
             const now=(await client.query('SELECT clock_timestamp() AS now')).rows[0].now;
-            if(recovered.fix_time>now)throw new Error('Adaptive replay returned future fix');
+            if(recovered.fix_time>now)throw new AdaptiveRecoveryUnavailableError('Adaptive replay returned future fix');
             const next=pick(recovered);
             next.writer_fence=lease.fence;
             // The retrieval is now, not an invented historical bridge receipt.
@@ -162,10 +161,50 @@ export class TrackingStateWriter {
                   [jeepneyId,direction.id,mapping.mappingId,context.contextVersion,contextFingerprint,eventRevision,
                     event.eventType,event.fromState,event.toState,event.fixTime,event.positionId,event.distanceM,event.corridorM,context.operatorId]);
             }
-            const finalized=outcome('RECONCILED',null,true,revision);
+            const finalized={...outcome('RECONCILED',null,true,revision),durableCheckpoint:true};
             this.#pending.set(finalized,projectionOf(jeepneyId,next,lease,revision,direction.corridorM));
             this.#adaptivePending.set(finalized,{jeepneyId,state:{...next,revision,durableRevision:revision},recovered:true});
             return finalized;
+        });
+    }
+    /**
+     * Bounded recovery may be impossible for one tracker (offline, stale, missing
+     * anchor, changed context or provider outage). Preserve committed events;
+     * invalidate only that tracker's current location/compliance under the new
+     * fence and keep its watermark/latch when identity did not change. The next
+     * genuine fix rebuilds evidence; never infer positions or missed events.
+     */
+    async resetAdaptiveForReconciliation(uniqueId, lease) {
+        if(!this.#adaptive) throw new Error('Adaptive recovery is not enabled');
+        const found=await this.pool.query('SELECT jeepney_id FROM traccar_device_mappings WHERE traccar_unique_id=$1',[uniqueId]);
+        const jeepneyId=found.rows[0]?.jeepney_id;
+        if(jeepneyId===undefined)return outcome('UNMAPPED');
+        return this.transaction(async client=>{
+            await this.requireLease(client,lease);
+            await lockTrackingContexts(client,[jeepneyId]);
+            const context=await this.contexts.resolve(jeepneyId,client), mapping=context.mapping;
+            if(!mapping||mapping.traccarUniqueId!==uniqueId)return outcome('UNMAPPED');
+            const stored=await client.query('SELECT '+columns.join(', ')+', revision, updated_at FROM vehicle_latest_states WHERE jeepney_id=$1 FOR UPDATE',[jeepneyId]);
+            const durable=stored.rows[0];
+            if(!durable)return outcome('RECONCILED');
+            const now=(await client.query('SELECT clock_timestamp() AS now')).rows[0].now;
+            const mappingFingerprint=sha256([mapping.mappingId,mapping.mappedAt.toISOString(),mapping.gpsDeviceId,mapping.gpsSetupRequestId,mapping.traccarUniqueId]);
+            const sameIdentity=durable.mapping_fingerprint===mappingFingerprint&&
+                durable.context_fingerprint===sha256(contextIdentity(context,mappingFingerprint));
+            const next=pick(durable);
+            if(!sameIdentity)clear(next,'CONTEXT_CHANGED',now);
+            else {
+                Object.assign(next,{location_status:'UNKNOWN',location_reason:'LEASE_LOST',motion_status:'UNKNOWN'});
+                resetCompliance(next,true,now);
+            }
+            // The REST status is applied separately by the ordinary writer.
+            // Keep its previous time watermark for same identity to prevent a
+            // stale/conflicting status from resurrecting the vehicle.
+            const result=await this.persist(client,jeepneyId,durable,next,lease,'RECONCILED','RECOVERY_GAP',
+                context.effectiveRouteDirection?.direction.corridorM,durable,now,true);
+            const pending=this.#adaptivePending.get(result);
+            if(pending)pending.recovered=true;
+            return result;
         });
     }
     /** Tracker connectivity (B4-1): same lease, key, context revalidation and CAS as positions. */
@@ -224,7 +263,27 @@ export class TrackingStateWriter {
      * Returns how many rows gained a new revision.
      */
     async sweep(lease, limit = 100) {
-        const candidates = await this.pool.query(`SELECT s.jeepney_id FROM vehicle_latest_states s
+        let candidates;
+        if(this.#adaptive){
+            const current=[], expired=[];
+            const now=+(this.#databaseNow?.()??new Date(this.#now()));
+            for(const [id,hot] of this.#hot){
+                if(hot.writer_fence!==lease.fence||this.#recoveryRequired.has(id))continue;
+                current.push(id);
+                if(hot.location_status==='FRESH'&&hot.fresh_until instanceof Date&&+hot.fresh_until<now)expired.push(id);
+            }
+            if(current.length===0)return 0;
+            // Use the hot freshness deadline, not the older SQL checkpoint.
+            // Filtering before LIMIT avoids starving expired trackers behind
+            // hundreds of fresh/absent SQL rows.
+            candidates=await this.pool.query(`SELECT s.jeepney_id FROM vehicle_latest_states s
+              JOIN jeepneys j ON j.id=s.jeepney_id
+              LEFT JOIN traccar_device_mappings m ON m.jeepney_id=s.jeepney_id
+              WHERE s.jeepney_id=ANY($2::uuid[]) AND (s.jeepney_id=ANY($3::uuid[])
+                  OR s.context_version IS DISTINCT FROM j.tracking_context_version
+                  OR (s.mapping_id IS NOT NULL AND m.id IS DISTINCT FROM s.mapping_id))
+              ORDER BY s.jeepney_id LIMIT $1`,[limit,current,expired]);
+        } else candidates = await this.pool.query(`SELECT s.jeepney_id FROM vehicle_latest_states s
        JOIN jeepneys j ON j.id = s.jeepney_id
        LEFT JOIN traccar_device_mappings m ON m.jeepney_id = s.jeepney_id
        WHERE (s.location_status = 'FRESH' AND s.fresh_until < clock_timestamp())
@@ -307,6 +366,7 @@ export class TrackingStateWriter {
                     traccar_device_id: null,
                 });
             }
+            if(this.#adaptive&&current!==undefined)Object.assign(next,{context_version:context.contextVersion,context_cutover_at:context.contextChangedAt,context_fingerprint:null});
             return write('RECONCILED');
         }
         const deviceId = item?.observation.deviceId ?? next.traccar_device_id;
@@ -445,7 +505,8 @@ export class TrackingStateWriter {
     async persist(client, jeepneyId, current, next, lease, disposition, reason, corridorM, durable, now, durableEvent) {
         const changed = current === undefined
             ? disposition === 'APPLIED'
-            : columns.some((column) => column !== 'writer_fence' && !same(current[column], next[column]));
+            : columns.some((column) => column !== 'writer_fence' && !same(current[column], next[column])) ||
+                (this.#adaptive && (durableEvent || current.writer_fence!==lease.fence));
         if (!changed)
             return outcome(disposition, reason, false, current?.revision ?? null);
         if (this.#adaptive) {
@@ -455,7 +516,7 @@ export class TrackingStateWriter {
                 {state: durable, acknowledgedAt: new Date(durable.updated_at).getTime()}, next, now.getTime(),
                 {hasDurableEvent: durableEvent});
             if (!checkpoint) {
-                const tentative = outcome(disposition, reason, true, revision);
+                const tentative = {...outcome(disposition, reason, true, revision),durableCheckpoint:false};
                 this.#pending.set(tentative, projectionOf(jeepneyId, next, lease, revision, corridorM));
                 this.#adaptivePending.set(tentative, {jeepneyId, state:{...next,revision,durableRevision:durable.revision}});
                 return tentative;
@@ -465,14 +526,14 @@ export class TrackingStateWriter {
         const expected = this.#adaptive ? durable : current;
         const adaptiveRevision = this.#adaptive ? String(BigInt(current?.revision ?? '0') + 1n) : null;
         const result = expected === undefined
-            ? await client.query(`INSERT INTO vehicle_latest_states(jeepney_id, ${columns.join(', ')})
-         VALUES ($1, ${columns.map((_, index) => `$${index + 2}`).join(', ')})
-         ON CONFLICT (jeepney_id) DO NOTHING RETURNING revision`, [jeepneyId, ...values])
+            ? await client.query(`INSERT INTO vehicle_latest_states(jeepney_id, ${columns.join(', ')}${this.#adaptive ? ', updated_at' : ''})
+         VALUES ($1, ${columns.map((_, index) => `$${index + 2}`).join(', ')}${this.#adaptive ? ', $' + (columns.length + 2) : ''})
+         ON CONFLICT (jeepney_id) DO NOTHING RETURNING revision`, [jeepneyId, ...values, ...(this.#adaptive ? [now] : [])])
             : await client.query(`UPDATE vehicle_latest_states
          SET ${columns.map((column, index) => `${column} = $${index + 4}`).join(', ')},
-           revision = ${this.#adaptive ? '$' + (columns.length + 4) : 'revision + 1'}, updated_at = clock_timestamp()
+           revision = ${this.#adaptive ? '$' + (columns.length + 4) : 'revision + 1'}, updated_at = ${this.#adaptive ? '$' + (columns.length + 5) : 'clock_timestamp()'}
          WHERE jeepney_id = $1 AND revision = $2 AND writer_fence <= $3 RETURNING revision`,
-                [jeepneyId, expected.revision, lease.fence, ...values, ...(this.#adaptive ? [adaptiveRevision] : [])]);
+                [jeepneyId, expected.revision, lease.fence, ...values, ...(this.#adaptive ? [adaptiveRevision, now] : [])]);
         const revision = result.rows[0]?.revision;
         if (revision === undefined) {
             // Under the advisory key and row lock only a newer fence can have moved an existing row.
@@ -480,7 +541,7 @@ export class TrackingStateWriter {
                 throw new LeaseLostError();
             throw new Error('Tracking state row was inserted outside the shared advisory key');
         }
-        const finalized = outcome(disposition, reason, true, revision);
+        const finalized = this.#adaptive ? {...outcome(disposition, reason, true, revision),durableCheckpoint:true} : outcome(disposition, reason, true, revision);
         if (this.#afterCommit) this.#pending.set(finalized, projectionOf(jeepneyId, next, lease, revision, corridorM));
         if (this.#adaptive) this.#adaptivePending.set(finalized, {jeepneyId,state:{...next,revision,durableRevision:revision}});
         return finalized;
@@ -488,7 +549,7 @@ export class TrackingStateWriter {
     /** Retries the whole transaction, never a statement, and acknowledges only after COMMIT. */
     async transaction(work) {
         if (!this.#adaptive) return this.#transaction(work);
-        // Isolated adaptive candidate serializes whole observation + publish to
+        // Adaptive mode serializes whole observation + publish to
         // prevent a later operation overtaking the private hot-state acknowledgement.
         const run = this.#adaptiveQueue.then(() => this.#transaction(work));
         this.#adaptiveQueue = run.catch(() => undefined);

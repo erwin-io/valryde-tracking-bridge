@@ -1,5 +1,7 @@
 # Adaptive tracking checkpoint cutover — implementation gates (22 December 2026)
-Status: development candidate; current SQL writer remains authoritative.
+Status: explicit deployment-capable adaptive mode; enabling it is a separate deployment step.
+
+Set BRIDGE_CHECKPOINT_MODE=adaptive with a verified ready BRIDGE_REDIS_URL and the existing API/Gateway live overlay. Optional BRIDGE_POSITION_WINDOW_MS=15 combines distinct-device routine fixes; status/event/invalid and same-device frames are barriers. Health reports checkpointMode, recoveryReady, checkpointCommits, acknowledgedStates, and recoveryGaps. No change to actual service is made by editing this repository. Routine updates still do SQL authorization, context, lease and PostGIS reads; write-count reduction is not a six-fold compute-cost guarantee.
 
 ## Existing reader and event contracts
 - Traccar is the full raw telemetry/history authority. The API tracking-history
@@ -67,5 +69,11 @@ Status: development candidate; current SQL writer remains authoritative.
    SQL rows from verified full hot state/Traccar before returning to legacy
    reads. No irreversible schema or production rollout during development.
 
-The checkpoint policy, transactional ledger, injected writer and reader overlays, actual PostgreSQL reduced-write and compliance transition tests, and bounded real Traccar-to-client smoke are implemented. The default writer and readers are intentionally not switched. Actual routine new-fence restart from authenticated Traccar raw history and audited event replay/dedup tests passed. Ambiguous/missing history and unverifiable provider status/material changes fail closed. Comprehensive recovery and generation-handoff parity remain production prerequisites. This avoids app state regression, silent compliance event loss
+The checkpoint policy, transactional ledger, injected writer and reader overlays, actual PostgreSQL reduced-write and compliance transition tests, and bounded real Traccar-to-client smoke are implemented. The default remains every-fix unless an operator explicitly enables adaptive mode. Actual routine new-fence restart from authenticated Traccar raw history and audited event replay/dedup tests passed. Ambiguous/missing history and unverifiable provider status/material changes fail closed. Comprehensive recovery and generation-handoff parity remain production prerequisites. This avoids app state regression, silent compliance event loss
 or misrepresenting cost savings.
+
+## Per-device recovery gap
+
+An unavailable or unverifiable bounded tail resets only that tracker to UNKNOWN, preserving previously committed events and a same-identity last measured point/watermark/latch. A genuine subsequent qualifying fix can rebuild state; missing telemetry or deviation events are not synthesized. Gaps are counted in local health and sanitized logs. A Redis/SQL/fence failure still stops acknowledgement, triggers a reconnect and requires a reconciled fence before RUNNING. Redis loses fresh keys by real 30-second TTL or explicit tombstone; a cold/old durable checkpoint is not live.
+
+Rollback: after adaptive is used, do not abruptly switch back to every-fix from a possibly older checkpoint. First verify current provider reconciliation in adaptive mode, then stop safely; a controlled full checkpoint flush or confirmed recovered checkpoint is required before legacy reader fallback.

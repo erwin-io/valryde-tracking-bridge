@@ -1,4 +1,6 @@
 import { LeaseLostError, leaseHeartbeatMs } from './tracking-lease.js';
+import { AdaptiveRecoveryUnavailableError } from './checkpoint-tail.js';
+import { TraccarError } from './traccar-client.js';
 /**
  * B4 durable mode for the Tracking Bridge: holds the fenced writer lease (heartbeat, reacquire with a
  * new fence after loss), turns each batch into ordered writer calls and runs the expiry/context sweep.
@@ -14,6 +16,10 @@ export class TrackingPersistence {
     #log;
     #counts = new Map();
     #lease = null;
+    #reconciledFence = null;
+    #recoveryGaps = 0;
+    #checkpointCommits = 0;
+    #acknowledgedStates = 0;
     #timers = [];
     #tick = Promise.resolve();
     #lastCommitAt;
@@ -41,23 +47,42 @@ export class TrackingPersistence {
         if (lease === null)
             throw new LeaseLostError();
         const receivedAt = new Date(this.#now()).toISOString();
-        // Recover bounded authenticated Traccar raw tail before an adaptive
-        // replacement lease exposes its latest position. Default writer unchanged.
+        // A newly acquired fence may not become RUNNING until authenticated
+        // provider reconciliation finishes; this forces a socket reconnect if
+        // the lease was replaced while the socket was otherwise healthy.
+        if(this.#options.recoverAdaptive&&!batch.reconciliation&&this.#reconciledFence!==lease.fence)
+            throw new LeaseLostError();
         if(batch.reconciliation&&this.#options.recoverAdaptive){
-            for(const device of batch.devices){
-                const recovery=await this.#writer.adaptiveRecoveryRequest(device.uniqueId,lease);
-                if(recovery===null)continue;
-                const latest=[...batch.positions,...batch.invalidPositions].find(position=>position.uniqueId===device.uniqueId);
-                if(!latest||String(recovery.deviceId)!==String(device.id))throw new Error('Adaptive latest provider position unavailable');
-                try {
-                    const raw=await this.#options.recoverAdaptive(recovery,device);
-                    await this.#writer.recoverAdaptiveRoutine(device.uniqueId,lease,{...raw,
-                        latestPositionId:latest.positionId,deviceStatus:device.status.toUpperCase()});
-                } catch(error) {
-                    this.#log('Adaptive checkpoint reconciliation unavailable',
-                        {reason:error instanceof Error && /^(Adaptive|Checkpoint|Traccar|Gap|Unverified|Ambiguous)/.test(error.message) ? error.message : 'RECOVERY_FAILED'});
-                    throw error;
+            try {
+                for(const device of batch.devices){
+                    const recovery=await this.#writer.adaptiveRecoveryRequest(device.uniqueId,lease);
+                    if(recovery===null)continue;
+                    const latest=[...batch.positions,...batch.invalidPositions].find(position=>position.uniqueId===device.uniqueId);
+                    let reason= recovery.reset ? 'STALE_CHECKPOINT' : !latest||String(recovery.deviceId)!==String(device.id) ? 'MISSING_PROVIDER_POSITION' : null;
+                    if(reason===null){
+                        try {
+                            const raw=await this.#options.recoverAdaptive(recovery,device);
+                            const recovered=await this.#writer.recoverAdaptiveRoutine(device.uniqueId,lease,{...raw,
+                                latestPositionId:latest.positionId,deviceStatus:device.status.toUpperCase()});
+                            this.#record(recovered);
+                        } catch(error) {
+                            // Only validation/provider evidence failures become a
+                            // per-device gap. DB, fence and Redis failures still
+                            // fail the whole batch and require a new fence.
+                            if(!(error instanceof AdaptiveRecoveryUnavailableError||error instanceof TraccarError))throw error;
+                            reason='UNVERIFIED_PROVIDER_TAIL';
+                        }
+                    }
+                    if(reason!==null){
+                        await this.#write(()=>this.#writer.resetAdaptiveForReconciliation(device.uniqueId,lease));
+                        this.#recoveryGaps++;
+                        this.#log('Adaptive checkpoint recovery gap',{reason});
+                    }
                 }
+            } catch (error) {
+                this.#lease=null;
+                this.#lastError=error instanceof LeaseLostError ? "LEASE_LOST" : "RECOVERY_FAILED";
+                throw error;
             }
         }
         // Connectivity first, in arrival order; ordered in the DB by Traccar lastUpdate, never by fixes.
@@ -103,21 +128,32 @@ export class TrackingPersistence {
                 throw new LeaseLostError();
             start = end;
         }
+        if (batch.reconciliation && this.#options.recoverAdaptive) {
+            if (this.#lease?.fence !== lease.fence || this.#lease.ownerId !== lease.ownerId) throw new LeaseLostError();
+            this.#reconciledFence=lease.fence;
+        }
     };
     async #write(run) {
         try {
             const applied = await run();
             const results = Array.isArray(applied) ? applied : [applied];
-            for (const result of results) {
-                this.#counts.set(result.disposition, (this.#counts.get(result.disposition) ?? 0) + 1);
-                if (result.materializedChange) this.#lastCommitAt = this.#now();
-            }
+            for (const result of results) this.#record(result);
         }
         catch (error) {
             // A failed database call cannot prove the old fence is still live.
             this.#lease = null;
             this.#lastError = error instanceof LeaseLostError ? 'LEASE_LOST' : 'WRITE_FAILED';
             throw error;
+        }
+    }
+    #record(result) {
+        this.#counts.set(result.disposition, (this.#counts.get(result.disposition) ?? 0) + 1);
+        if (result.materializedChange) {
+            this.#lastCommitAt = this.#now();
+            if(this.#options.recoverAdaptive){
+                this.#acknowledgedStates++;
+                if(result.durableCheckpoint===true)this.#checkpointCommits++;
+            }
         }
     }
     /** Idempotent: stops ticks, waits for the running one, then releases only a still-matching lease. */
@@ -135,6 +171,8 @@ export class TrackingPersistence {
     health() {
         return {
             leaseHeld: this.#lease !== null,
+            ...(this.#options.recoverAdaptive ? {checkpointMode:'adaptive', recoveryReady:this.#lease!==null&&this.#reconciledFence===this.#lease.fence,
+                recoveryGaps:this.#recoveryGaps, checkpointCommits:this.#checkpointCommits, acknowledgedStates:this.#acknowledgedStates} : {checkpointMode:'every-fix'}),
             fence: this.#lease?.fence ?? null,
             lastCommitAt: this.#lastCommitAt === undefined ? null : new Date(this.#lastCommitAt).toISOString(),
             lastError: this.#lastError ?? null,
@@ -146,7 +184,9 @@ export class TrackingPersistence {
     }
     async #maintain() {
         try {
-            if (this.#lease !== null && await this.#leases.heartbeat(this.#lease, this.#options.phase?.()))
+            const phase=this.#options.phase?.();
+            const visiblePhase=this.#options.recoverAdaptive&&phase==='RUNNING'&&this.#reconciledFence!==this.#lease?.fence?'RECONCILING':phase;
+            if (this.#lease !== null && await this.#leases.heartbeat(this.#lease, visiblePhase))
                 return;
             if (this.#lease !== null)
                 this.#log('Tracking writer lease lost', { fence: this.#lease.fence });
@@ -162,11 +202,14 @@ export class TrackingPersistence {
     }
     async #sweep() {
         const lease = this.#lease;
-        if (lease === null)
+        if (lease === null || (this.#options.recoverAdaptive&&this.#reconciledFence!==lease.fence))
             return;
         try {
-            if (await this.#writer.sweep(lease, this.#options.sweepBatch ?? 100) > 0)
-                this.#lastCommitAt = this.#now();
+            const changed=await this.#writer.sweep(lease, this.#options.sweepBatch ?? 100);
+            if(changed>0){
+                this.#lastCommitAt=this.#now();
+                if(this.#options.recoverAdaptive){this.#checkpointCommits+=changed;this.#acknowledgedStates+=changed;}
+            }
         }
         catch {
             // A failed sweep also makes the cached lease unsafe for subsequent writes.

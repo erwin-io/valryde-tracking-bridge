@@ -1,8 +1,17 @@
+import { validateRedisUrl } from './redis-config.js';
 import { bounded, loadTraccarConfig } from './traccar-config.js';
 // Operational settings only; these are not route-compliance or commuter-availability thresholds.
 export function loadBridgeConfig(source = process.env, { diagnostic = false } = {}) {
     const persistence = diagnostic ? null : loadPersistenceConfig(source);
     const traccar = loadTraccarConfig(source);
+    const checkpointMode = source.BRIDGE_CHECKPOINT_MODE?.trim() || 'every-fix';
+    if (!['every-fix', 'adaptive'].includes(checkpointMode))
+        throw new Error('BRIDGE_CHECKPOINT_MODE must be every-fix or adaptive');
+    const redisUrl = source.BRIDGE_REDIS_URL?.trim();
+    if (checkpointMode === 'adaptive') {
+        if (diagnostic || !redisUrl) throw new Error('Adaptive checkpoints require durable mode and Redis');
+        validateRedisUrl(redisUrl);
+    }
     const config = {
         traccar,
         socketUrl: `${traccar.baseUrl.replace(/^http/, 'ws')}/api/socket`,
@@ -22,7 +31,7 @@ export function loadBridgeConfig(source = process.env, { diagnostic = false } = 
     };
     if (config.reconnectMaxMs < config.reconnectBaseMs)
         throw new Error('Bridge reconnect maximum must cover base delay');
-    return { ...config, persistence };
+    return { ...config, persistence, checkpointMode };
 }
 function loadPersistenceConfig(source) {
     const databaseUrl = source.VALRYDE_DATABASE_URL?.trim() ?? '';

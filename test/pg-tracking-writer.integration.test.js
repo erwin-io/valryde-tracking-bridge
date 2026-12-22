@@ -7,6 +7,8 @@ import { TraccarClient } from '../src/tracking/traccar-client.js';
 import { TrackingPersistence } from '../src/tracking/tracking-persistence.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
+import { createClient } from 'redis';
+import { createLiveProjection } from '../src/tracking/live-projection.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bumpTrackingContexts, lockTrackingContexts } from '../src/db/tracking-context.js';
 import { TrackingContextService } from '../src/services/tracking-context-service.js';
@@ -21,6 +23,8 @@ if (databaseUrl !== undefined) {
 }
 const describeDatabase = databaseUrl === undefined ? describe.skip : describe;
 const schema = process.env.TEST_DATABASE_SCHEMA ?? 'dbo';
+const testRedis = process.env.TEST_REDIS_URL;
+if(testRedis && new URL(testRedis).hostname!=='127.0.0.1')throw Error('Disposable loopback Redis required');
 // Session lock shared with the schema test: the primary lease row is a singleton.
 const leaseTestMutex = 8_642_100_013;
 // Stage 13b B2 evidence on real PostgreSQL/PostGIS with Agent A's A006 context (not a stub).
@@ -58,6 +62,8 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
     afterAll(async () => {
         try {
             await releaseLease();
+            if((await pool.query("SELECT to_regclass('vehicle_tracking_history_samples') IS NOT NULL AS present")).rows[0].present)
+                await pool.query('DELETE FROM vehicle_tracking_history_samples WHERE jeepney_id = ANY($1::uuid[])',[jeepneyIds]);
             await pool.query('DELETE FROM route_compliance_events WHERE jeepney_id = ANY($1::uuid[])', [jeepneyIds]);
             await pool.query('DELETE FROM vehicle_latest_states WHERE jeepney_id = ANY($1::uuid[])', [jeepneyIds]);
             await pool.query('DELETE FROM traccar_device_mappings WHERE jeepney_id = ANY($1::uuid[])', [jeepneyIds]);
@@ -182,6 +188,102 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
             expect(checkpoints).toEqual([0,61]);expect(delivered).toBe(7);
             expect((await state(vehicle.jeepneyId)).revision).toBe('7');
         } finally { await leases.heartbeat(lease); }
+    });
+    async function adaptiveFleetScenario(size) {
+        const fleet=[];
+        for(let i=0;i<size;i++)fleet.push(await eligibleVehicle());
+        const redis=createClient({url:testRedis,disableOfflineQueue:true});
+        await redis.connect();
+        const publish=createLiveProjection(redis), delivered=new Map(), perVehicle=new Map(), last=new Map();
+        const keys=fleet.map(v=>'valryde:tracking:v1:vehicle:{'+v.jeepneyId+'}');
+        const start=await dbNow(60_000);
+        let now=start, checkpoints=0, accepted=0, expiryCount=0;
+        await pool.query("UPDATE tracking_bridge_leases SET expires_at=clock_timestamp()+interval '20 minutes' WHERE deployment_key='primary'");
+        const shadow=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,databaseNow:()=>new Date(now),
+          afterCommit:async record=>{
+              const ack=await publish(record);
+              if(ack===1&&record.position){delivered.set(record.jeepneyId,record.position.fixTime);}
+              return ack;
+          }});
+        const scheduled=(i,t)=>{
+            if(size===5)return i<3||t<60||t>=120;
+            if(i<200)return true;
+            if(i<700)return t<60||t>=120+Math.floor((i-200)/100)*10;
+            if(i<900)return t<90||t>=170+Math.floor((i-700)/100)*10;
+            return t<110||t>=210;
+        };
+        try {
+            for(const v of fleet)await shadow.applyStatus({deviceId:v.deviceId,uniqueId:v.uniqueId,status:'online',
+                lastUpdate:new Date(now-1000).toISOString(),source:'REST_RECONCILIATION',sequence:'1'},lease);
+            for(let t=0;t<300;t+=10){
+                now=start+t*1000;
+                let expired;
+                do{expired=await shadow.sweep(lease,100);expiryCount+=expired;}while(expired===100);
+                const due=fleet.filter((_,i)=>scheduled(i,t));
+                for(let at=0;at<due.length;at+=16){
+                    const chunk=due.slice(at,at+16), obs=chunk.map(v=>observation(v,now-100,{latitude:10.30+t/1000000,motion:true}));
+                    const results=await shadow.applyBatch(obs,lease);
+                    for(let i=0;i<chunk.length;i++){
+                        const id=chunk[i].jeepneyId;
+                        expect(results[i].disposition).toBe('APPLIED');
+                        expect(delivered.get(id)).toBe(obs[i].fixTime);
+                        accepted++;
+                        last.set(id,{t,fix:obs[i]});
+                    }
+                }
+                const rows=(await pool.query('SELECT jeepney_id,fix_time FROM vehicle_latest_states WHERE jeepney_id=ANY($1::uuid[])',[fleet.map(v=>v.jeepneyId)])).rows;
+                for(const row of rows){
+                    if(+row.fix_time===now-100){
+                        checkpoints++;
+                        const list=perVehicle.get(row.jeepney_id)??[];
+                        list.push(t);perVehicle.set(row.jeepney_id,list);
+                    }
+                }
+                const live=await redis.mGet(keys.map(k=>k+':latest'));
+                for(let i=0;i<fleet.length;i++){
+                    const point=last.get(fleet[i].jeepneyId);
+                    const expected=point!==undefined&&t-point.t<30;
+                    expect(live[i]!==null).toBe(expected);
+                    if(expected)expect(JSON.parse(live[i]).position.fixTime).toBe(point.fix.fixTime);
+                }
+            }
+            const first=fleet[0], previous=last.get(first.jeepneyId).fix;
+            expect((await shadow.apply(previous,lease)).disposition).toBe('DUPLICATE');
+            expect((await shadow.apply(observation(first,now-5000),lease)).disposition).toBe('OUT_OF_ORDER');
+            const always=size===5?3:200;
+            for(let i=0;i<always;i++)expect(perVehicle.get(fleet[i].jeepneyId)).toEqual([0,60,120,180,240]);
+            expect(accepted).toBe(size===5?138:23300);
+            expect(checkpoints).toBe(size===5?23:4300);
+            const migration012=(await pool.query("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE filename LIKE '012_%') AS installed")).rows[0].installed;
+            if(migration012){
+                const samples=Number((await pool.query("SELECT count(*) FROM vehicle_tracking_history_samples WHERE jeepney_id=ANY($1::uuid[])",[fleet.map(v=>v.jeepneyId)])).rows[0].count);
+                expect(samples).toBe(checkpoints);
+                console.log(JSON.stringify({sampledHistoryRows:samples}));
+            }
+            expect(expiryCount).toBe(size===5?2:800);
+            console.log(JSON.stringify({scenario:'mixed-pause-fleet',size,minutes:5,accepted,positionCheckpoints:checkpoints,expiryCount,livePositionsAcknowledged:accepted}));
+        } finally {
+            await redis.del(keys.flatMap(k=>[k+':latest',k+':version']));
+            await redis.quit();
+            await leases.heartbeat(lease);
+        }
+    }
+    it.skipIf(!testRedis)('five trackers, five simulated minutes: three steady, two pause and resume',async()=>adaptiveFleetScenario(5),120_000);
+    it.skipIf(!testRedis||process.env.TEST_ADAPTIVE_LOAD!=='1')('1000 trackers with staggered pauses/recovery and active remainder',async()=>adaptiveFleetScenario(1000),600_000);
+    it('cold stale tracker resets under a verified lease; genuine next fix rebuilds current state',async()=>{
+        const vehicle=await eligibleVehicle();
+        const now=await dbNow(0);
+        await writer.apply(observation(vehicle,now-100),lease);
+        const expected=(await state(vehicle.jeepneyId)).fix_time;
+        const delivered=[];
+        const replacement=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async record=>{delivered.push(record);return 1;}});
+        const reset=await replacement.resetAdaptiveForReconciliation(vehicle.uniqueId,lease);
+        expect(reset.reason).toBe('RECOVERY_GAP');
+        expect(await state(vehicle.jeepneyId)).toMatchObject({location_status:'UNKNOWN',route_compliance:'UNKNOWN',fix_time:expected});
+        expect(delivered.at(-1).position).toBeNull();
+        const fresh=await dbNow(0);
+        await replacement.apply(observation(vehicle,fresh),lease);
+        expect(await state(vehicle.jeepneyId)).toMatchObject({location_status:'FRESH'});
     });
     it('recovers routine anchored real-provider tail under a new lease and rejects ambiguous recovery', async () => {
         const vehicle=await eligibleVehicle();
@@ -321,6 +423,76 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         } finally {
             await bridge.stop();
             await persistence.stop();
+            for (const c of sockets) c.destroy();
+            await new Promise(resolve => server.close(resolve));
+            lease = await acquired(randomUUID());
+        }
+    }, 15000);
+
+    it.skipIf(!testRedis)('adaptive real HTTP/WebSocket plus actual Redis keeps routine checkpoint unchanged on reconnect', async () => {
+        const vehicle = await eligibleVehicle();
+        const other = await eligibleVehicle();
+        await leases.release(lease);
+        const sockets = new Set();
+        let upgrades = 0;
+        let socket;
+        let latest = [];
+        const statusAt=new Date(Date.now()-3000).toISOString();
+        const redis=createClient({url:testRedis});
+        await redis.connect();
+        const k=v=>'valryde:tracking:v1:vehicle:{'+v.jeepneyId+'}';
+        const publish=createLiveProjection(redis);
+        const adaptiveWriter=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:publish});
+        const server = createServer((req, res) => {
+            if (req.method === 'POST' && req.url === '/api/session') {
+                res.writeHead(200, { 'Set-Cookie': 'JSESSIONID=isolated; Path=/' }).end('{}'); return;
+            }
+            if (req.headers.cookie !== 'JSESSIONID=isolated') { res.writeHead(401).end(); return; }
+            if (req.url === '/api/devices') {
+                res.end(JSON.stringify([vehicle, other].map(v => ({ id: Number(v.deviceId), uniqueId: v.uniqueId, status: 'online', lastUpdate:statusAt })))); return;
+            }
+            if (req.url === '/api/positions') { res.end(JSON.stringify(latest)); return; }
+            res.writeHead(404).end();
+        });
+        server.on('upgrade', (req, conn) => {
+            const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+            conn.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');
+            upgrades++; socket = conn; sockets.add(conn);
+            conn.on('error', () => undefined); conn.on('close', () => sockets.delete(conn));
+        });
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        const cfg = loadBridgeConfig({ TRACCAR_BASE_URL:'http://127.0.0.1:'+server.address().port, TRACCAR_EMAIL:'fixture@example.test', TRACCAR_PASSWORD:'fixture', BRIDGE_RECONNECT_BASE_MS:'10', BRIDGE_RECONNECT_MAX_MS:'20', BRIDGE_POSITION_WINDOW_MS:'15' });
+        const persistence = new TrackingPersistence(adaptiveWriter, leases, {ownerId:randomUUID(), recoverAdaptive:async()=>{throw Error('Unexpected cold recovery on same-fence reconnect');}});
+        const bridge = new TrackingBridge(cfg, { client:new TraccarClient(cfg.traccar), sink:persistence.sink });
+        const push = (point) => {
+            const payload = Buffer.from(JSON.stringify({ positions:[point] }));
+            const head = Buffer.alloc(4); head[0]=0x81; head[1]=126; head.writeUInt16BE(payload.length,2);
+            socket.write(Buffer.concat([head,payload]));
+        };
+        const point = (v,id,ms,lat) => { const time = new Date(ms).toISOString(); return { id, deviceId:Number(v.deviceId), valid:true, latitude:lat, longitude:123.88, fixTime:time, deviceTime:time, serverTime:time, speed:10, course:90 }; };
+        const until = async check => { const deadline=Date.now()+5000; while(Date.now()<deadline){ if (await check()) return; await delay(10); } throw new Error('Bridge acceptance timed out'); };
+        try {
+            expect(await persistence.start()).toBe(true);
+            bridge.start();
+            await until(() => bridge.state === 'RUNNING');
+            const fix = await dbNow(-2000);
+            push(point(vehicle, 100, fix, 10.30)); push(point(other, 101, fix, 10.301));
+            await until(async () => bridge.health().counters.positionsAccepted === 2 && await redis.get(k(vehicle)+':latest')!==null && await redis.get(k(other)+':latest')!==null);
+            expect((await state(vehicle.jeepneyId)).point).toBe('POINT(123.88 10.3)');
+            expect((await state(other.jeepneyId)).point).toBe('POINT(123.88 10.301)');
+            latest = [point(vehicle, 102, fix + 1000, 10.302)];
+            socket.destroy();
+            await until(() => upgrades >= 2 && bridge.state === 'RUNNING');
+            push(point(vehicle, 99, fix - 1000, 10.298));
+            await until(() => bridge.health().counters.positionsOutOfOrder > 0);
+            await until(async()=>JSON.parse(await redis.get(k(vehicle)+':latest')??'null')?.position.latitude===10.302);
+            expect((await state(vehicle.jeepneyId)).point).toBe('POINT(123.88 10.3)');
+            expect(persistence.health()).toMatchObject({checkpointMode:'adaptive',recoveryReady:true,leaseHeld:true});
+        } finally {
+            await bridge.stop();
+            await persistence.stop();
+            await redis.del([vehicle,other].flatMap(v=>[k(v)+':latest',k(v)+':version']));
+            await redis.quit();
             for (const c of sockets) c.destroy();
             await new Promise(resolve => server.close(resolve));
             lease = await acquired(randomUUID());
