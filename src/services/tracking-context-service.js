@@ -10,7 +10,7 @@ export class TrackingContextService {
     constructor(transitService) {
         this.transitService = transitService;
     }
-    async resolve(jeepneyId, executor) {
+    async resolve(jeepneyId, executor, point = null) {
         // One statement, so eligibility is judged from a single coherent view of the joined rows.
         const result = await executor.query(`SELECT j.operator_id, j.status::text AS jeepney_status,
          j.tracking_context_version::text AS context_version,
@@ -42,7 +42,7 @@ export class TrackingContextService {
             };
         }
         const reason = ineligibility(row, jeepneyId);
-        const route = await this.routeContext(jeepneyId, executor);
+        const route = await this.routeContext(jeepneyId, executor, point);
         return {
             jeepneyId,
             operatorId: row.operator_id,
@@ -56,10 +56,10 @@ export class TrackingContextService {
         };
     }
     // Only the known conflict outcome becomes CONFLICT; every other error propagates and rolls back.
-    async routeContext(jeepneyId, executor) {
+    async routeContext(jeepneyId, executor, point) {
         let effective;
         try {
-            effective = await this.transitService.resolveEffectiveRouteDirection(jeepneyId, executor);
+            effective = await this.transitService.resolveEffectiveRouteDirection(jeepneyId, executor, point);
         }
         catch (error) {
             if (error instanceof ApiError && error.code === 'ROUTE_ASSIGNMENT_CONFLICT') {
@@ -69,8 +69,7 @@ export class TrackingContextService {
         }
         if (effective === null)
             return { effective: null, usability: 'UNASSIGNED' };
-        const route = await executor.query('SELECT status FROM transit_routes WHERE id = $1', [effective.direction.routeId]);
-        const usable = effective.direction.status === 'ACTIVE' && route.rows[0]?.status === 'ACTIVE';
+        const usable = effective.routeStatus === 'ACTIVE' && effective.directions.length > 0;
         return { effective, usability: usable ? 'USABLE' : 'INACTIVE' };
     }
 }

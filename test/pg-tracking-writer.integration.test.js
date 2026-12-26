@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { loadBridgeConfig as configForMode } from '../src/tracking/bridge-config.js';
 const loadBridgeConfig = source => configForMode(source, { diagnostic: true });
@@ -39,6 +40,9 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
     let userId;
     let directionId;
     let wideDirectionId;
+    let oppositeDirectionId;
+    let routeId;
+    let wideRouteId;
     let lease;
     let positionSequence = 1_000;
     beforeAll(async () => {
@@ -49,13 +53,16 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         await pool.query('INSERT INTO users(id, email, display_name) VALUES ($1, $2, $3)', [userId, `${userId}@writer.example.test`, 'Writer fixture']);
         const route = await pool.query(`INSERT INTO transit_routes(route_code, public_name, route_color_hex, status)
        VALUES ($1, 'Writer route', '#445566', 'ACTIVE') RETURNING id`, [`B2-${suffix}`]);
+        routeId = route.rows[0].id;
+        const wideRoute = await pool.query(`INSERT INTO transit_routes(route_code,public_name,route_color_hex,status) VALUES ($1,'Wide fixture','#445566','ACTIVE') RETURNING id`, [`WIDE-${suffix}`]);
+        wideRouteId=wideRoute.rows[0].id;
         const direction = await pool.query(`INSERT INTO route_directions(route_id, direction_label, origin_name, destination_name, geometry, status)
        VALUES ($1, 'OUTBOUND', 'A', 'B', ST_GeomFromText('LINESTRING(123.88 10.29,123.88 10.31)', 4326), 'ACTIVE')
        RETURNING id`, [route.rows[0]?.id]);
         directionId = direction.rows[0]?.id ?? '';
         const wide = await pool.query(`INSERT INTO route_directions(route_id, direction_label, origin_name, destination_name, geometry, corridor_m, status)
-       VALUES ($1, 'INBOUND', 'B', 'A', ST_GeomFromText('LINESTRING(123.88 10.31,123.88 10.29)', 4326), 150, 'ACTIVE')
-       RETURNING id`, [route.rows[0]?.id]);
+       VALUES ($1, 'INBOUND', 'A', 'B', ST_GeomFromText('LINESTRING(123.88 10.29,123.88 10.31)', 4326), 150, 'ACTIVE')
+       RETURNING id`, [wideRouteId]);
         wideDirectionId = wide.rows[0]?.id ?? '';
         lease = await acquired(randomUUID());
     });
@@ -72,8 +79,8 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
             await pool.query('DELETE FROM vehicle_applications WHERE jeepney_id = ANY($1::uuid[])', [jeepneyIds]);
             await pool.query('DELETE FROM vehicle_route_assignments WHERE jeepney_id = ANY($1::uuid[])', [jeepneyIds]);
             await pool.query('DELETE FROM jeepneys WHERE id = ANY($1::uuid[])', [jeepneyIds]);
-            await pool.query('DELETE FROM route_directions WHERE id = ANY($1::uuid[])', [[directionId, wideDirectionId]]);
-            await pool.query('DELETE FROM transit_routes WHERE route_code = $1', [`B2-${suffix}`]);
+            await pool.query('DELETE FROM route_directions WHERE id = ANY($1::uuid[])', [[directionId, wideDirectionId, oppositeDirectionId].filter(Boolean)]);
+            await pool.query('DELETE FROM transit_routes WHERE id = ANY($1::uuid[])', [[routeId,wideRouteId]]);
             await pool.query('DELETE FROM users WHERE id = $1', [userId]);
             await mutex.query('SELECT pg_advisory_unlock($1)', [leaseTestMutex]);
         }
@@ -196,12 +203,37 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         await redis.connect();
         const publish=createLiveProjection(redis), delivered=new Map(), perVehicle=new Map(), last=new Map();
         const keys=fleet.map(v=>'valryde:tracking:v1:vehicle:{'+v.jeepneyId+'}');
-        const start=await dbNow(60_000);
+        let start=await dbNow(size===1000?0:60_000);
         let now=start, checkpoints=0, accepted=0, expiryCount=0;
         await pool.query("UPDATE tracking_bridge_leases SET expires_at=clock_timestamp()+interval '20 minutes' WHERE deployment_key='primary'");
-        const shadow=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,databaseNow:()=>new Date(now),
+        const metrics=new Map();
+        const observe=async (client,args)=>{
+            const sql=typeof args[0]==='string'?args[0]:args[0]?.text??'';
+            const key=sql.includes('WITH direct AS')?'assigned-route+geometry':
+                sql.includes('SELECT j.operator_id')?'eligibility-context':
+                sql.includes('FROM vehicle_latest_states WHERE jeepney_id')?'latest-state-lock':
+                sql.includes('WITH c AS')?'clock-fences':
+                sql.includes('INSERT INTO vehicle_latest_states')||sql.includes('UPDATE vehicle_latest_states')?'checkpoint-write':
+                sql.split(/\s+/)[0];
+            const tick=performance.now();
+            try{return await client.query(...args);}
+            finally {
+                const stat=metrics.get(key)??{count:0,ms:0};
+                stat.count++;stat.ms+=performance.now()-tick;metrics.set(key,stat);
+            }
+        };
+        const monitoredPool=size===1000?{
+            query:(...args)=>observe(pool,args),
+            connect:async()=>{
+                const client=await pool.connect();
+                return {query:(...args)=>observe(client,args),release:()=>client.release()};
+            },
+        }:pool;
+        let redisMs=0;
+        const shadow=new TrackingStateWriter(monitoredPool,contexts,{adaptiveCheckpoint:true,databaseNow:()=>new Date(now),
           afterCommit:async record=>{
-              const ack=await publish(record);
+              const tick=performance.now();
+              const ack=await publish(record);redisMs+=performance.now()-tick;
               if(ack===1&&record.position){delivered.set(record.jeepneyId,record.position.fixTime);}
               return ack;
           }});
@@ -215,14 +247,22 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         try {
             for(const v of fleet)await shadow.applyStatus({deviceId:v.deviceId,uniqueId:v.uniqueId,status:'online',
                 lastUpdate:new Date(now-1000).toISOString(),source:'REST_RECONCILIATION',sequence:'1'},lease);
+            // Real 1000-tracker schedule: Redis TTL follows wall time, so run
+            // actual 10-second waves rather than synthetic clock acceleration.
+            // The small five-tracker deterministic regression stays virtual.
+            if(size===1000)start=await dbNow(1000);
             for(let t=0;t<300;t+=10){
+                if(size===1000)await delay(Math.max(0,start+t*1000-Date.now()));
+                const waveStart=Date.now();
+                metrics.clear();redisMs=0;const batchTimes=[];
                 now=start+t*1000;
                 let expired;
                 do{expired=await shadow.sweep(lease,100);expiryCount+=expired;}while(expired===100);
                 const due=fleet.filter((_,i)=>scheduled(i,t));
                 for(let at=0;at<due.length;at+=16){
                     const chunk=due.slice(at,at+16), obs=chunk.map(v=>observation(v,now-100,{latitude:10.30+t/1000000,motion:true}));
-                    const results=await shadow.applyBatch(obs,lease);
+                    const tick=performance.now();
+                    const results=await shadow.applyBatch(obs,lease);batchTimes.push(performance.now()-tick);
                     for(let i=0;i<chunk.length;i++){
                         const id=chunk[i].jeepneyId;
                         expect(results[i].disposition).toBe('APPLIED');
@@ -243,8 +283,18 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
                 for(let i=0;i<fleet.length;i++){
                     const point=last.get(fleet[i].jeepneyId);
                     const expected=point!==undefined&&t-point.t<30;
-                    expect(live[i]!==null).toBe(expected);
+                    expect(live[i]!==null,`size=${size} wave=${t} elapsed=${Date.now()-waveStart}ms wall-vs-logical=${Date.now()-now}ms last=${point?.t}`).toBe(expected);
                     if(expected)expect(JSON.parse(live[i]).position.fixTime).toBe(point.fix.fixTime);
+                }
+                if(size===1000){
+                    const ms=Date.now()-waveStart;
+                    const ordered=batchTimes.slice().sort((a,b)=>a-b);
+                    const report=JSON.stringify({wave:t,fixes:due.length,elapsedMs:ms,fixesPerSecond:Math.round(due.length*1000/ms),
+                        batchP95Ms:Math.round(ordered[Math.ceil(ordered.length*.95)-1]??0),batchWorstMs:Math.round(ordered.at(-1)??0),
+                        redisAggregateMs:Math.round(redisMs),queries:Object.fromEntries([...metrics].map(([key,value])=>[key,{count:value.count,ms:Math.round(value.ms)}]))});
+                    console.log(report);
+                    if(process.env.TEST_ADAPTIVE_LOAD_REPORT)appendFileSync(process.env.TEST_ADAPTIVE_LOAD_REPORT,report+'\n');
+                    expect(Date.now()-now,'1000-tracker wave exceeded 10-second real cadence').toBeLessThan(10_000);
                 }
             }
             const first=fleet[0], previous=last.get(first.jeepneyId).fix;
@@ -261,7 +311,9 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
                 console.log(JSON.stringify({sampledHistoryRows:samples}));
             }
             expect(expiryCount).toBe(size===5?2:800);
-            console.log(JSON.stringify({scenario:'mixed-pause-fleet',size,minutes:5,accepted,positionCheckpoints:checkpoints,expiryCount,livePositionsAcknowledged:accepted}));
+            const summary=JSON.stringify({scenario:'mixed-pause-fleet',size,minutes:5,accepted,positionCheckpoints:checkpoints,expiryCount,livePositionsAcknowledged:accepted});
+            console.log(summary);
+            if(size===1000&&process.env.TEST_ADAPTIVE_LOAD_REPORT)appendFileSync(process.env.TEST_ADAPTIVE_LOAD_REPORT,summary+'\n');
         } finally {
             await redis.del(keys.flatMap(k=>[k+':latest',k+':version']));
             await redis.quit();
@@ -403,7 +455,7 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
             const head = Buffer.alloc(4); head[0]=0x81; head[1]=126; head.writeUInt16BE(payload.length,2);
             socket.write(Buffer.concat([head,payload]));
         };
-        const point = (v,id,ms,lat) => { const time = new Date(ms).toISOString(); return { id, deviceId:Number(v.deviceId), valid:true, latitude:lat, longitude:123.88, fixTime:time, deviceTime:time, serverTime:time, speed:10, course:90 }; };
+        const point = (v,id,ms,lat) => { const time = new Date(ms).toISOString(); return { id, deviceId:Number(v.deviceId), valid:true, latitude:lat, longitude:123.88, fixTime:time, deviceTime:time, serverTime:time, speed:10, course:0 }; };
         const until = async check => { const deadline=Date.now()+5000; while(Date.now()<deadline){ if (await check()) return; await delay(10); } throw new Error('Bridge acceptance timed out'); };
         try {
             expect(await persistence.start()).toBe(true);
@@ -469,7 +521,7 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
             const head = Buffer.alloc(4); head[0]=0x81; head[1]=126; head.writeUInt16BE(payload.length,2);
             socket.write(Buffer.concat([head,payload]));
         };
-        const point = (v,id,ms,lat) => { const time = new Date(ms).toISOString(); return { id, deviceId:Number(v.deviceId), valid:true, latitude:lat, longitude:123.88, fixTime:time, deviceTime:time, serverTime:time, speed:10, course:90 }; };
+        const point = (v,id,ms,lat) => { const time = new Date(ms).toISOString(); return { id, deviceId:Number(v.deviceId), valid:true, latitude:lat, longitude:123.88, fixTime:time, deviceTime:time, serverTime:time, speed:10, course:0 }; };
         const until = async check => { const deadline=Date.now()+5000; while(Date.now()<deadline){ if (await check()) return; await delay(10); } throw new Error('Bridge acceptance timed out'); };
         try {
             expect(await persistence.start()).toBe(true);
@@ -715,11 +767,12 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
     });
     it('B3: corridor distance is geodesic and inclusive; a direction can configure a wider corridor', async () => {
         const cases = [
-            [99, directionId, 'ON_ROUTE', 0], [101, directionId, 'UNKNOWN', 1],
-            [140, wideDirectionId, 'ON_ROUTE', 0], [160, wideDirectionId, 'UNKNOWN', 1],
+            [99, directionId, 'ON_ROUTE', 0], [101, directionId, 'ON_ROUTE', 1],
+            [140, wideDirectionId, 'ON_ROUTE', 0], [160, wideDirectionId, 'ON_ROUTE', 1],
         ];
         for (const [meters, direction, compliance, outside] of cases) {
             const vehicle = await eligibleVehicle(direction);
+            await writer.apply(observation(vehicle, await dbNow(-2_000)), lease);
             await writer.apply(observation(vehicle, await dbNow(-1_000), await pointEast(meters)), lease);
             const row = await state(vehicle.jeepneyId);
             expect(row).toMatchObject({ route_compliance: compliance, consecutive_outside: outside });
@@ -727,15 +780,17 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         }
         // At the 100 m boundary the verdict follows ST_DWithin exactly: inside iff distance <= corridor.
         const edge = await eligibleVehicle();
+        await writer.apply(observation(edge, await dbNow(-2_000)), lease);
         await writer.apply(observation(edge, await dbNow(-1_000), await pointEast(100)), lease);
         const row = await state(edge.jeepneyId);
-        expect(row.route_compliance === 'ON_ROUTE').toBe(row.distance_m <= 100);
+        expect(row.consecutive_outside === 0).toBe(row.distance_m <= 100);
     });
     it('B3: invalid fixes and A006 context changes reset to UNKNOWN; only the same context keeps the latch', async () => {
         const vehicle = await eligibleVehicle();
         const t = await dbNow(-50_000);
         const away = await pointEast(300);
         const timed = clockedWriter();
+        await timed.at(t-1000, observation(vehicle,t-1000));
         for (const offset of [0, 2_000, 4_000])
             await timed.at(t + offset, observation(vehicle, t + offset, away));
         expect((await state(vehicle.jeepneyId)).route_compliance).toBe('OFF_ROUTE');
@@ -745,9 +800,10 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         expect((await state(vehicle.jeepneyId)).route_compliance).toBe('UNKNOWN');
         await timed.at(t + 10_000, observation(vehicle, t + 10_000));
         expect((await events(vehicle.jeepneyId)).map((event) => [event.event_type, event.from_state])).toEqual([
-            ['ROUTE_DEVIATION', 'UNKNOWN'], ['ROUTE_REENTRY', 'UNKNOWN'],
+            ['ROUTE_DEVIATION', 'ON_ROUTE'], ['ROUTE_REENTRY', 'UNKNOWN'],
         ]);
         const moved = await eligibleVehicle();
+        await timed.at(t-1000, observation(moved,t-1000));
         for (const offset of [0, 2_000, 4_000])
             await timed.at(t + offset, observation(moved, t + offset, away));
         await bump(moved.jeepneyId);
@@ -791,6 +847,7 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         const away = await pointEast(300);
         const near = await pointEast(10);
         const timed = clockedWriter();
+        await timed.at(t-1000, observation(vehicle,t-1000));
         for (const offset of [0, 2_000, 4_000])
             await timed.at(t + offset, observation(vehicle, t + offset, away));
         await timed.at(t + 6_000, observation(vehicle, t + 6_000, near));
@@ -908,9 +965,47 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         return {
             deviceId: vehicle.deviceId, uniqueId: vehicle.uniqueId, positionId: String(positionSequence), valid: true,
             latitude: 10.3, longitude: 123.88, fixTime, deviceTime: fixTime, serverTime: fixTime,
-            speedKph: 30, heading: 90, receivedAt: new Date().toISOString(), ...overrides,
+            speedKph: 30, heading: 0, receivedAt: new Date().toISOString(), ...overrides,
         };
     }
+    it('canonical route survives unknown direction and resolves opposite travel without historical assignment', async () => {
+        const opposite=await pool.query(`INSERT INTO route_directions(route_id,direction_label,origin_name,destination_name,geometry,status)
+            VALUES ($1,'REVERSE','B','A',ST_GeomFromText('LINESTRING(123.88 10.31,123.88 10.29)',4326),'ACTIVE') RETURNING id`,[routeId]);
+        oppositeDirectionId=opposite.rows[0].id;
+        const vehicle=await eligibleVehicle();
+        const t=await dbNow(-12000);
+        await writer.apply(observation(vehicle,t,{motion:false,speedKph:0}),lease);
+        expect(await state(vehicle.jeepneyId)).toMatchObject({route_id:routeId,route_direction_id:null,route_resolution:'AMBIGUOUS',route_compliance:'UNKNOWN',location_status:'FRESH'});
+        const sample=await pool.query('SELECT route_id,route_direction_id FROM vehicle_tracking_history_samples WHERE jeepney_id=$1',[vehicle.jeepneyId]);
+        expect(sample.rows).toEqual([{route_id:routeId,route_direction_id:null}]);
+        await writer.apply(observation(vehicle,t+1000,{motion:true,heading:0}),lease);
+        expect(await state(vehicle.jeepneyId)).toMatchObject({route_id:routeId,route_direction_id:directionId,route_compliance:'ON_ROUTE'});
+        await writer.apply(observation(vehicle,t+2000,{motion:false,speedKph:0}),lease);
+        expect(await state(vehicle.jeepneyId)).toMatchObject({route_direction_id:null,route_resolution:'AMBIGUOUS'});
+        await writer.apply(observation(vehicle,t+3000,{motion:true,heading:180}),lease);
+        expect(await state(vehicle.jeepneyId)).toMatchObject({route_direction_id:oppositeDirectionId,route_compliance:'ON_ROUTE'});
+        // Same canonical route, new active-plan projection and cutover.
+        await pool.query("UPDATE route_directions SET status='INACTIVE' WHERE id=$1",[oppositeDirectionId]);
+        await bump(vehicle.jeepneyId);
+        await writer.reconcile(vehicle.jeepneyId,lease);
+        expect(await state(vehicle.jeepneyId)).toMatchObject({route_id:routeId,route_direction_id:null,route_resolution:'AMBIGUOUS',route_compliance:'UNKNOWN'});
+        const assignedRoute=await pool.query('SELECT route_id,route_direction_id FROM vehicle_route_assignments WHERE jeepney_id=$1',[vehicle.jeepneyId]);
+        expect(assignedRoute.rows[0]).toMatchObject({route_id:routeId,route_direction_id:null});
+        await pool.query("UPDATE route_directions SET status='ACTIVE' WHERE id=$1",[oppositeDirectionId]);
+        const marginal=await eligibleVehicle();
+        const marginalPoint=await pointEast(105);
+        for(const offset of [0,1000,2000]) await writer.apply(observation(marginal,t+offset,{...marginalPoint,motion:false,speedKph:0}),lease);
+        expect(await state(marginal.jeepneyId)).toMatchObject({route_direction_id:null,route_compliance:'UNKNOWN'});
+        expect(await events(marginal.jeepneyId)).toHaveLength(0);
+        const distant=await eligibleVehicle();
+        for(const offset of [0,1000,2000]) await writer.apply(observation(distant,t+offset,{longitude:123.91}),lease);
+        expect(await state(distant.jeepneyId)).toMatchObject({route_id:routeId,route_direction_id:null,
+            route_resolution:'AMBIGUOUS',route_compliance:'OFF_ROUTE'});
+        const routeEvents=await events(distant.jeepneyId);
+        expect(routeEvents).toHaveLength(1);
+        expect(routeEvents[0]).toMatchObject({route_id:routeId,route_direction_id:null,event_type:'ROUTE_DEVIATION'});
+        await pool.query("UPDATE route_directions SET status='INACTIVE' WHERE id=$1",[oppositeDirectionId]);
+    });
     async function eligibleVehicle(assignedDirection = directionId) {
         const jeepney = await pool.query(`INSERT INTO jeepneys(created_by_user_id, plate_no, color_hex, status) VALUES ($1, $2, '#112233', 'ACTIVE')
        RETURNING id`, [userId, `B2-${suffix}-${randomUUID().slice(0, 8)}`]);
@@ -929,7 +1024,7 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
          mapped_at)
        VALUES ($1, $2, $3, $4, $5, clock_timestamp() - interval '1 minute') RETURNING mapped_at`, [request.rows[0]?.id, gpsDeviceId, jeepneyId, uniqueId, userId]);
         if (assignedDirection !== null) {
-            await pool.query('INSERT INTO vehicle_route_assignments(jeepney_id, route_direction_id, assigned_by_user_id) VALUES ($1, $2, $3)', [jeepneyId, assignedDirection, userId]);
+            await pool.query('INSERT INTO vehicle_route_assignments(jeepney_id, route_id, assigned_by_user_id) SELECT $1, route_id, $3 FROM route_directions WHERE id=$2', [jeepneyId, assignedDirection, userId]);
         }
         // Mapping and cutover precede the fixtures' fixes, as a real mapping workflow's version bump would.
         await pool.query(`UPDATE jeepneys SET tracking_context_changed_at = clock_timestamp() - interval '1 minute' WHERE id = $1`, [jeepneyId]);

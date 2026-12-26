@@ -32,7 +32,7 @@ export function projectionOf(jeepneyId, next, lease, revision, corridorM) {
     next.latitude !== null && next.longitude !== null && next.fix_time !== null &&
     next.fresh_until !== null;
   return {schemaVersion:1, jeepneyId, writerFence:String(lease.fence), revision:String(revision),
-    contextVersion:String(next.context_version), directionId:next.route_direction_id,
+    contextVersion:String(next.context_version), routeId:next.route_id??null, directionId:fresh && next.route_resolution==='RESOLVED' ? next.route_direction_id : null,
     routeCompliance:next.route_compliance, trackerStatus:next.tracker_status,
     motionStatus:next.motion_status, distanceM:next.distance_m,
     commuterEligible:fresh && next.route_resolution==='RESOLVED' && next.route_compliance==='ON_ROUTE' &&

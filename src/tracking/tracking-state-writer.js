@@ -4,11 +4,14 @@ import { lockTrackingContexts } from '../db/tracking-context.js';
 import { applyQualifyingFix, expireCompliance, resetCompliance, } from './route-compliance.js';
 import { AdaptiveRecoveryUnavailableError, replayValidatedTail, selectCheckpointTail } from './checkpoint-tail.js';
 import { checkpointRequired } from './checkpoint-policy.js';
+import { resolveObservedDirection } from './direction-resolver.js';
 import { projectionOf } from './live-projection.js';
 import { LeaseLostError } from './tracking-lease.js';
 // Frozen Stage 13b values (B0 matrix M2, Amendment 1 X7); deliberately not configuration.
 const freshnessMs = 30_000;
 const maxSpeedKph = 300;
+// Conservative extra margin for unresolved direction GPS evidence.
+const routeWideOutsideMarginM = 12;
 const maxAttempts = 3;
 const deadlineMs = 10_000;
 const transientCodes = new Set(['40P01', '40001', '55P03']);
@@ -20,7 +23,7 @@ const columns = [
     'observed_at', 'received_at', 'location_status', 'location_reason',
     'tracker_status', 'status_source_time', 'status_observed_at', 'status_source', 'status_epoch', 'status_sequence',
     'motion_status',
-    'route_direction_id', 'route_assignment_id', 'route_resolution', 'context_version', 'context_cutover_at',
+    'route_id', 'route_direction_id', 'route_assignment_id', 'route_resolution', 'context_version', 'context_cutover_at',
     'context_fingerprint',
     'route_compliance', 'distance_m', 'outside_since', 'consecutive_outside', 'consecutive_inside', 'reentry_required',
     'compliance_changed_at',
@@ -105,14 +108,15 @@ export class TrackingStateWriter {
             await this.requireLease(client,lease);
             await lockTrackingContexts(client,[jeepneyId]);
             const context=await this.contexts.resolve(jeepneyId,client), mapping=context.mapping;
-            const direction=context.effectiveRouteDirection?.direction;
+            const directions=context.effectiveRouteDirection?.directions ?? [];
             if(!mapping||mapping.traccarUniqueId!==uniqueId||!context.telemetryEligible||
-               context.routeUsability!=='USABLE'||!direction)throw new AdaptiveRecoveryUnavailableError('Adaptive recovery context changed');
+               context.routeUsability!=='USABLE'||!directions.length)throw new AdaptiveRecoveryUnavailableError('Adaptive recovery context changed');
             const saved=await client.query(`SELECT ${columns.join(', ')},revision,updated_at
               FROM vehicle_latest_states WHERE jeepney_id=$1 FOR UPDATE`,[jeepneyId]);
             const durable=saved.rows[0];
+            const direction=directions.find(d=>d.id===durable?.route_direction_id);
             if(!durable||durable.tracker_status!==deviceStatus||deviceStatus!=='ONLINE'||
-               durable.route_direction_id!==direction.id)throw new AdaptiveRecoveryUnavailableError('Adaptive recovery status or route changed');
+               (durable.route_direction_id!==null&&durable.route_direction_id!==direction?.id)||durable.route_id!==context.effectiveRouteDirection.routeId)throw new AdaptiveRecoveryUnavailableError('Adaptive recovery status or route changed');
             const mappingFingerprint=sha256([mapping.mappingId,mapping.mappedAt.toISOString(),mapping.gpsDeviceId,
                 mapping.gpsSetupRequestId,mapping.traccarUniqueId]);
             const contextFingerprint=sha256(contextIdentity(context,mappingFingerprint));
@@ -122,12 +126,20 @@ export class TrackingStateWriter {
                 contextVersion:context.contextVersion,mappingFingerprint});
             if(String(tail.at(-1)?.id??durable.traccar_position_id)!==String(latestPositionId))
                 throw new AdaptiveRecoveryUnavailableError('Adaptive tail does not cover provider latest position');
+            let previous=durable;
             const replay=await replayValidatedTail(durable,tail,async position=>{
-                const result=await client.query(`SELECT ST_Distance(point.g,rd.geometry::geography,true) AS distance_m,
+                const observed=resolveObservedDirection(directions,{latitude:position.latitude,longitude:position.longitude,
+                    speedKph:position.speed*1.852,heading:position.course,motion:position.motion},previous);
+                if((observed?.id??null)!==(direction?.id??null))throw new AdaptiveRecoveryUnavailableError('Observed direction changed in adaptive tail');
+                previous={latitude:position.latitude,longitude:position.longitude,route_direction_id:direction?.id??null};
+                const result=await client.query(`SELECT rd.id,ST_Distance(point.g,rd.geometry::geography,true) AS distance_m,
                   ST_DWithin(point.g,rd.geometry::geography,rd.corridor_m,true) AS inside,rd.corridor_m
                   FROM route_directions rd,(SELECT ST_SetSRID(ST_MakePoint($2::float8,$3::float8),4326)::geography AS g) point
-                  WHERE rd.id=$1`,[direction.id,position.longitude,position.latitude]);
-                return {distanceM:result.rows[0]?.distance_m,inside:result.rows[0]?.inside,corridorM:result.rows[0]?.corridor_m};
+                  WHERE rd.route_id=$1 AND rd.status='ACTIVE' ORDER BY distance_m,rd.id`,[context.effectiveRouteDirection.routeId,position.longitude,position.latitude]);
+                const chosen=direction?result.rows.find(row=>row.id===direction.id):
+                    result.rows.every(row=>!row.inside&&row.distance_m>row.corridor_m+routeWideOutsideMarginM)?result.rows[0]:undefined;
+                if(!chosen||result.rows.length!==directions.length)throw new AdaptiveRecoveryUnavailableError('Ambiguous route-wide tail evidence');
+                return {distanceM:chosen.distance_m,inside:chosen.inside,corridorM:chosen.corridor_m};
             },{allowHistoricalEvents});
             const recovered=replay.next;
             await this.requireLease(client,lease);
@@ -154,15 +166,15 @@ export class TrackingStateWriter {
                 // Final recovered checkpoint and every verified historical transition
                 // are one transaction. An already committed event implies a newer
                 // checkpoint anchor; a conflicting revision is not silently ignored.
-                await client.query(`INSERT INTO route_compliance_events(jeepney_id,route_direction_id,mapping_id,context_version,
+                await client.query(`INSERT INTO route_compliance_events(jeepney_id,route_id,route_direction_id,mapping_id,context_version,
                   context_fingerprint,state_revision,event_type,from_state,to_state,fix_time,traccar_position_id,
                   distance_m,corridor_m,operator_id_at_event)
-                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-                  [jeepneyId,direction.id,mapping.mappingId,context.contextVersion,contextFingerprint,eventRevision,
+                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+                  [jeepneyId,context.effectiveRouteDirection.routeId,direction?.id??null,mapping.mappingId,context.contextVersion,contextFingerprint,eventRevision,
                     event.eventType,event.fromState,event.toState,event.fixTime,event.positionId,event.distanceM,event.corridorM,context.operatorId]);
             }
             const finalized={...outcome('RECONCILED',null,true,revision),durableCheckpoint:true};
-            this.#pending.set(finalized,projectionOf(jeepneyId,next,lease,revision,direction.corridorM));
+            this.#pending.set(finalized,projectionOf(jeepneyId,next,lease,revision,direction?.corridorM));
             this.#adaptivePending.set(finalized,{jeepneyId,state:{...next,revision,durableRevision:revision},recovered:true});
             return finalized;
         });
@@ -192,7 +204,13 @@ export class TrackingStateWriter {
             const sameIdentity=durable.mapping_fingerprint===mappingFingerprint&&
                 durable.context_fingerprint===sha256(contextIdentity(context,mappingFingerprint));
             const next=pick(durable);
-            if(!sameIdentity)clear(next,'CONTEXT_CHANGED',now);
+            if(!sameIdentity){
+                clear(next,'CONTEXT_CHANGED',now);
+                Object.assign(next,{route_id:context.effectiveRouteDirection?.routeId??null,route_direction_id:null,
+                    route_assignment_id:context.effectiveRouteDirection?.assignmentId??null,
+                    route_resolution:resolution[context.routeUsability],context_version:context.contextVersion,
+                    context_cutover_at:context.contextChangedAt,context_fingerprint:sha256(contextIdentity(context,mappingFingerprint))});
+            }
             else {
                 Object.assign(next,{location_status:'UNKNOWN',location_reason:'LEASE_LOST',motion_status:'UNKNOWN'});
                 resetCompliance(next,true,now);
@@ -201,7 +219,7 @@ export class TrackingStateWriter {
             // Keep its previous time watermark for same identity to prevent a
             // stale/conflicting status from resurrecting the vehicle.
             const result=await this.persist(client,jeepneyId,durable,next,lease,'RECONCILED','RECOVERY_GAP',
-                context.effectiveRouteDirection?.direction.corridorM,durable,now,true);
+                context.effectiveRouteDirection?.directions.find(d=>d.id===next.route_direction_id)?.corridorM,durable,now,true);
             const pending=this.#adaptivePending.get(result);
             if(pending)pending.recovered=true;
             return result;
@@ -310,7 +328,8 @@ export class TrackingStateWriter {
             await this.requireLease(client, lease);
             await lockTrackingContexts(client, [jeepneyId]);
         }
-        const context = await this.contexts.resolve(jeepneyId, client);
+        const context = await this.contexts.resolve(jeepneyId, client,
+            item?.kind==='POSITION'&&item.parsed.qualifies?item.observation:null);
         const mapping = context.mapping;
         if (item !== null && (mapping === null || mapping.traccarUniqueId !== item.observation.uniqueId)) {
             return outcome('UNMAPPED');
@@ -356,7 +375,7 @@ export class TrackingStateWriter {
         const compliance = next;
         let durableEvent = false;
         const write = (disposition, reason = null) => this.persist(client, jeepneyId, current, next, lease, disposition, reason,
-            context.effectiveRouteDirection?.direction.corridorM, durable, clock.now, durableEvent);
+            context.effectiveRouteDirection?.directions.find(d=>d.id===next.route_direction_id)?.corridorM, durable, clock.now, durableEvent);
         if (mapping === null) {
             // Reconcile only: the mapping is gone, so no provider identity or point may remain.
             if (current !== undefined && next.mapping_id !== null) {
@@ -366,7 +385,9 @@ export class TrackingStateWriter {
                     traccar_device_id: null,
                 });
             }
-            if(this.#adaptive&&current!==undefined)Object.assign(next,{context_version:context.contextVersion,context_cutover_at:context.contextChangedAt,context_fingerprint:null});
+            if(current!==undefined)Object.assign(next,{route_id:context.effectiveRouteDirection?.routeId??null,
+                route_assignment_id:context.effectiveRouteDirection?.assignmentId??null,route_direction_id:null,
+                route_resolution:resolution[context.routeUsability],context_version:context.contextVersion,context_cutover_at:context.contextChangedAt,context_fingerprint:null});
             return write('RECONCILED');
         }
         const deviceId = item?.observation.deviceId ?? next.traccar_device_id;
@@ -397,14 +418,17 @@ export class TrackingStateWriter {
             });
         }
         Object.assign(next, {
-            route_direction_id: context.routeUsability === 'USABLE' || context.routeUsability === 'INACTIVE'
-                ? effective?.direction.id ?? null : null,
+            route_id: effective?.routeId ?? null,
+            route_direction_id: context.routeUsability === 'USABLE' && next.context_fingerprint===contextFingerprint &&
+                effective?.directions.some(d=>d.id===next.route_direction_id)
+                ? next.route_direction_id : null,
             route_assignment_id: effective?.assignmentId ?? null,
-            route_resolution: resolution[context.routeUsability],
+            route_resolution: context.routeUsability==='USABLE' && next.context_fingerprint===contextFingerprint && effective?.directions.some(d=>d.id===next.route_direction_id) ? 'RESOLVED' : resolution[context.routeUsability],
             context_version: context.contextVersion,
             context_cutover_at: context.contextChangedAt,
             context_fingerprint: contextFingerprint,
         });
+        if(next.route_resolution!=='RESOLVED' && next.route_resolution!=='AMBIGUOUS')resetCompliance(next,false,clock.now);
         if (!context.telemetryEligible) {
             if (next.location_reason !== 'INELIGIBLE')
                 clear(next, 'INELIGIBLE', clock.now);
@@ -438,6 +462,8 @@ export class TrackingStateWriter {
             if (parsed.fix.getTime() < next.observed_at.getTime())
                 return write('OUT_OF_ORDER');
         }
+        const priorDirection=next.route_direction_id;
+        const priorPosition={latitude:next.latitude,longitude:next.longitude,route_direction_id:priorDirection};
         const priorFix = next.fix_time instanceof Date ? next.fix_time : null;
         const continuous = priorFix !== null && next.observed_at instanceof Date &&
             next.observed_at.getTime() === priorFix.getTime() &&
@@ -472,31 +498,34 @@ export class TrackingStateWriter {
         // Only a newly accepted, fresh, not-ahead fix on a usable route counts toward compliance.
         let transition = null;
         let corridor;
-        const directionId = context.routeUsability === 'USABLE' ? effective?.direction.id : undefined;
-        if (parsed.qualifies && !clock.arrived_stale && !clock.fix_ahead && directionId !== undefined) {
-            const geometry = await client.query(`SELECT ST_Distance(point.g, rd.geometry::geography, true) AS distance_m,
-           ST_DWithin(point.g, rd.geometry::geography, rd.corridor_m, true) AS inside, rd.corridor_m
-         FROM route_directions rd, (SELECT ST_SetSRID(ST_MakePoint($2::float8, $3::float8), 4326)::geography AS g) point
-         WHERE rd.id = $1`, [directionId, observation.longitude, observation.latitude]);
-            corridor = geometry.rows[0];
-            if (corridor === undefined)
-                throw new Error('Resolved route direction disappeared under its advisory key');
-            transition = applyQualifyingFix(compliance, {
-                inside: corridor.inside, distanceM: corridor.distance_m, fixTime: parsed.fix, continuous, now: clock.now,
-            });
-        }
-        else {
-            resetCompliance(compliance, true, clock.now);
-        }
+        const direction=parsed.qualifies&&!clock.arrived_stale&&!clock.fix_ahead&&context.routeUsability==='USABLE'
+            ? resolveObservedDirection(effective.directions,observation,continuous?priorPosition:null):null;
+        const directionId=direction?.id ?? (!parsed.qualifies ? priorDirection : null);
+        if(directionId!==priorDirection)resetCompliance(compliance,true,clock.now);
+        next.route_direction_id=directionId??null;
+        next.route_resolution=directionId?'RESOLVED':resolution[context.routeUsability];
+        if (parsed.qualifies && !clock.arrived_stale && !clock.fix_ahead && context.routeUsability==='USABLE') {
+            // Spatial verdicts were calculated with the assigned-plan context read.
+            // Sorting only the active directions selects minimum distance evidence;
+            // no extra per-fix database round trip.
+            const evidence=effective.evidence.slice().sort((a,b)=>a.distance_m-b.distance_m||a.id.localeCompare(b.id));
+            if(evidence.length!==effective.directions.length||evidence.some(row=>!Number.isFinite(row.distance_m)||typeof row.inside!=='boolean'))
+                throw new Error('Invalid assigned route geometry evidence');
+            corridor=directionId!=null?evidence.find(row=>row.id===directionId):
+                evidence.every(row=>!row.inside&&row.distance_m>row.corridor_m+routeWideOutsideMarginM)?evidence[0]:undefined;
+            if(corridor!==undefined) transition=applyQualifyingFix(compliance,{inside:corridor.inside,
+                distanceM:corridor.distance_m,fixTime:parsed.fix,continuous,now:clock.now});
+            else resetCompliance(compliance,true,clock.now);
+        } else resetCompliance(compliance,true,clock.now);
         durableEvent = transition !== null;
         const result = await write('APPLIED');
         if (transition !== null && corridor !== undefined) {
             // Same transaction as the revision; UNIQUE(jeepney_id, state_revision) makes a replay a no-op.
-            await client.query(`INSERT INTO route_compliance_events(jeepney_id, route_direction_id, mapping_id, context_version,
+            await client.query(`INSERT INTO route_compliance_events(jeepney_id, route_id, route_direction_id, mapping_id, context_version,
            context_fingerprint, state_revision, event_type, from_state, to_state, fix_time, traccar_position_id,
            distance_m, corridor_m, operator_id_at_event)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-         ON CONFLICT (jeepney_id, state_revision) DO NOTHING`, [jeepneyId, directionId, mapping.mappingId, context.contextVersion, contextFingerprint, result.revision,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+         ON CONFLICT (jeepney_id, state_revision) DO NOTHING`, [jeepneyId, effective.routeId, directionId, mapping.mappingId, context.contextVersion, contextFingerprint, result.revision,
                 transition.eventType, transition.fromState, transition.toState, parsed.fix, observation.positionId,
                 corridor.distance_m, corridor.corridor_m, context.operatorId]);
         }
@@ -579,9 +608,9 @@ export class TrackingStateWriter {
                 // Never emit uncommitted state or hold a DB connection across Redis I/O.
                 // A projection outage cannot roll back an already committed transition.
                 let adaptiveFailure = false;
-                for (const result of Array.isArray(value) ? value : [value]) {
+                const publishResult = async result => {
                     const projection = this.#pending.get(result);
-                    if (!projection) continue;
+                    if (!projection) return;
                     this.#pending.delete(result);
                     const adaptive = this.#adaptivePending.get(result);
                     this.#adaptivePending.delete(result);
@@ -600,7 +629,12 @@ export class TrackingStateWriter {
                             adaptiveFailure = true;
                         }
                     }
-                }
+                };
+                // Adaptive batches are explicitly distinct vehicle IDs. Publish their
+                // committed independent version fences together (Redis auto-pipelining),
+                // while retaining strict serial ordering across whole transactions.
+                if(this.#adaptive&&Array.isArray(value))await Promise.all(value.map(publishResult));
+                else for(const result of Array.isArray(value)?value:[value])await publishResult(result);
                 if (adaptiveFailure) throw new Error('Adaptive checkpoint tail recovery required');
                 return value;
             }
@@ -611,13 +645,13 @@ export class TrackingStateWriter {
         }
     }
 }
-const resolution = { USABLE: 'RESOLVED', UNASSIGNED: 'UNASSIGNED', INACTIVE: 'INACTIVE', CONFLICT: 'CONFLICT' };
+const resolution = { USABLE: 'AMBIGUOUS', UNASSIGNED: 'UNASSIGNED', INACTIVE: 'INACTIVE', CONFLICT: 'CONFLICT' };
 function contextIdentity(context, mappingFingerprint) {
     const effective = context.effectiveRouteDirection;
     return [
         context.contextVersion, mappingFingerprint, context.operatorId, context.routeUsability,
-        effective?.assignmentId ?? null, effective?.direction.id ?? null, effective?.direction.status ?? null,
-        effective?.direction.corridorM ?? null, effective?.direction.geometry ?? null,
+        effective?.assignmentId ?? null, effective?.routeId ?? null, effective?.routeStatus ?? null,
+        effective?.directions ?? [],
     ];
 }
 function blankState() {
@@ -642,7 +676,7 @@ function clear(state, reason, now) {
         'motion_status',
     ])
         state[column] = blank[column];
-    Object.assign(state, { location_status: 'UNKNOWN', location_reason: reason });
+    Object.assign(state, { location_status: 'UNKNOWN', location_reason: reason, route_direction_id:null, route_resolution:state.route_id?'AMBIGUOUS':'UNASSIGNED' });
     resetCompliance(state, false, now);
 }
 function parse(observation) {

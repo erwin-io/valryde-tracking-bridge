@@ -4,7 +4,7 @@
 // migrated would change compliance debounce and availability semantics.
 const materialFields=[
     'writer_fence','mapping_id','gps_device_id','mapping_fingerprint',
-    'context_version','context_fingerprint','route_direction_id','route_assignment_id',
+    'context_version','context_fingerprint','route_id','route_direction_id','route_assignment_id',
     'route_resolution','location_status','location_reason','tracker_status','motion_status',
     'route_compliance','reentry_required',
 ];

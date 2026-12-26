@@ -2,13 +2,18 @@ import { describe, it, expect } from 'vitest';
 import { projectionOf, createLiveProjection, validateRedisUrl } from '../src/tracking/live-projection.js';
 const now=new Date();
 const state={ location_status:'FRESH',tracker_status:'ONLINE',latitude:10.32,longitude:123.9,
-  fix_time:now, fresh_until:new Date(+now+30000),route_direction_id:'route',context_version:'9007199254740993',
+  fix_time:now, fresh_until:new Date(+now+30000),route_id:'canonical',route_direction_id:'route',context_version:'9007199254740993',
   route_compliance:'ON_ROUTE',route_resolution:'RESOLVED',distance_m:20,motion_status:'MOVING',heading:45,speed_kph:20,traccar_device_id:'private',gps_device_id:'private' };
 describe('private live projection',()=>{
   it('exposes only allowlisted fields, H3 candidate cell and exact version strings',()=>{
     const p=projectionOf('vehicle',state,{fence:'9007199254740993'},'9007199254740994',100);
     expect(p).toMatchObject({writerFence:'9007199254740993',revision:'9007199254740994',contextVersion:'9007199254740993'});
     expect(p.commuterEligible).toBe(true);
+    expect(p.routeId).toBe('canonical');
+    expect(projectionOf('vehicle',{...state,route_direction_id:null,route_resolution:'AMBIGUOUS',route_compliance:'OFF_ROUTE'},{fence:'1'},'2',100)).toMatchObject({
+      routeId:'canonical',directionId:null,routeCompliance:'OFF_ROUTE',commuterEligible:false,position:{latitude:10.32,longitude:123.9},
+    });
+    expect(projectionOf('vehicle',{...state,location_status:'STALE'},{fence:'1'},'2')).toMatchObject({directionId:null,position:null});
     expect(projectionOf('vehicle',{...state,distance_m:120},{fence:'1'},'2',100).commuterEligible).toBe(false);
     expect(p.cell).toMatch(/^[0-9a-f]+$/);expect(p.gps_device_id).toBeUndefined();expect(p.traccar_device_id).toBeUndefined();
     expect(projectionOf('vehicle',{...state,tracker_status:'OFFLINE'},{fence:'1'},'2').position).toBeNull();

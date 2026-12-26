@@ -77,3 +77,21 @@ or misrepresenting cost savings.
 An unavailable or unverifiable bounded tail resets only that tracker to UNKNOWN, preserving previously committed events and a same-identity last measured point/watermark/latch. A genuine subsequent qualifying fix can rebuild state; missing telemetry or deviation events are not synthesized. Gaps are counted in local health and sanitized logs. A Redis/SQL/fence failure still stops acknowledgement, triggers a reconnect and requires a reconciled fence before RUNNING. Redis loses fresh keys by real 30-second TTL or explicit tombstone; a cold/old durable checkpoint is not live.
 
 Rollback: after adaptive is used, do not abruptly switch back to every-fix from a possibly older checkpoint. First verify current provider reconciliation in adaptive mode, then stop safely; a controlled full checkpoint flush or confirmed recovered checkpoint is required before legacy reader fallback.
+
+### Route-level assignment (API migration 016 required)
+
+Assignments name the permanent route. The writer reads only that route's active
+materialized plan directions under the existing tracking-context lock. A
+measured direction is selected from local segment tangent, measured heading,
+continuous displacement and corridor proximity; shared/ambiguous paths and
+terminal turns are not resolved by assignment order. Current unresolved
+positions remain private to authorized fleet/administrative readers; commuter
+eligibility requires a resolved active direction and on-route evidence.
+A current accepted fix outside every active direction corridor by at least
+12 additional metres can start a route-wide deviation debounce, with nullable
+observed direction; recorded events retain canonical route identity. Geometry
+verdicts are exact PostGIS geography calculations in the existing one
+assigned-route geometry query. Direction/route changes remain material
+checkpoints, and adaptive replay fails closed on unverifiable direction
+transitions. Deploy only after migration 016; pin CI schema checkout to the
+actual published API migration commit.

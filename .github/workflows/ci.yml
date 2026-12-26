@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: erwin-io/valryde-api
-          ref: 99170bd7593d8c1621dbf0ccc606c34f14ce42ce
+          ref: 2cbe905f5a799d8e6ba0ef8d53e5f705411b0ad8
           path: schema-source
           persist-credentials: false
       - run: npm ci --prefix schema-source
