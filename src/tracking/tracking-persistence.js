@@ -21,7 +21,8 @@ export class TrackingPersistence {
     #checkpointCommits = 0;
     #acknowledgedStates = 0;
     #timers = [];
-    #tick = Promise.resolve();
+    #heartbeatTick = null;
+    #sweepTick = null;
     #lastCommitAt;
     #lastError;
     /** Status ingress order; strictly increasing for the life of the process (epoch = lease fence). */
@@ -37,8 +38,8 @@ export class TrackingPersistence {
     async start() {
         await this.#maintain();
         this.#timers = [
-            setInterval(() => this.#serial(() => this.#maintain()), this.#options.heartbeatMs ?? leaseHeartbeatMs),
-            setInterval(() => this.#serial(() => this.#sweep()), this.#options.sweepMs ?? 1_000),
+            setInterval(() => this.#scheduleHeartbeat(), this.#options.heartbeatMs ?? leaseHeartbeatMs),
+            setInterval(() => this.#scheduleSweep(), this.#options.sweepMs ?? 1_000),
         ];
         return this.#lease !== null;
     }
@@ -74,21 +75,20 @@ export class TrackingPersistence {
                         }
                     }
                     if(reason!==null){
-                        await this.#write(()=>this.#writer.resetAdaptiveForReconciliation(device.uniqueId,lease));
+                        await this.#write(lease,()=>this.#writer.resetAdaptiveForReconciliation(device.uniqueId,lease));
                         this.#recoveryGaps++;
                         this.#log('Adaptive checkpoint recovery gap',{reason});
                     }
                 }
             } catch (error) {
-                this.#lease=null;
-                this.#lastError=error instanceof LeaseLostError ? "LEASE_LOST" : "RECOVERY_FAILED";
+                this.#invalidate(lease,error instanceof LeaseLostError ? "LEASE_LOST" : "RECOVERY_FAILED");
                 throw error;
             }
         }
         // Connectivity first, in arrival order; ordered in the DB by Traccar lastUpdate, never by fixes.
         for (const device of batch.devices) {
             this.#statusSequence += 1n;
-            await this.#write(() => this.#writer.applyStatus({
+            await this.#write(lease,() => this.#writer.applyStatus({
                 deviceId: String(device.id), uniqueId: device.uniqueId, status: device.status,
                 lastUpdate: device.lastUpdate ?? null,
                 source: batch.reconciliation ? 'REST_RECONCILIATION' : 'DEVICE',
@@ -116,9 +116,9 @@ export class TrackingPersistence {
             for (let at = start; at < end; at += 16) parts.push(items.slice(at, Math.min(at + 16, end)));
             const writes = parts.map(async part => {
                 if (this.#writer.applyBatch === undefined) {
-                    for (const item of part) await this.#write(() => this.#writer.apply(item, lease));
+                    for (const item of part) await this.#write(lease,() => this.#writer.apply(item, lease));
                 } else {
-                    await this.#write(() => this.#writer.applyBatch(part, lease));
+                    await this.#write(lease,() => this.#writer.applyBatch(part, lease));
                 }
             });
             const results = await Promise.allSettled(writes);
@@ -133,7 +133,7 @@ export class TrackingPersistence {
             this.#reconciledFence=lease.fence;
         }
     };
-    async #write(run) {
+    async #write(lease,run) {
         try {
             const applied = await run();
             const results = Array.isArray(applied) ? applied : [applied];
@@ -141,8 +141,7 @@ export class TrackingPersistence {
         }
         catch (error) {
             // A failed database call cannot prove the old fence is still live.
-            this.#lease = null;
-            this.#lastError = error instanceof LeaseLostError ? 'LEASE_LOST' : 'WRITE_FAILED';
+            this.#invalidate(lease,error instanceof LeaseLostError ? 'LEASE_LOST' : 'WRITE_FAILED');
             throw error;
         }
     }
@@ -161,7 +160,7 @@ export class TrackingPersistence {
         for (const timer of this.#timers)
             clearInterval(timer);
         this.#timers = [];
-        await this.#tick;
+        await Promise.all([this.#heartbeatTick,this.#sweepTick]);
         const lease = this.#lease;
         this.#lease = null;
         if (lease !== null)
@@ -179,25 +178,44 @@ export class TrackingPersistence {
             dispositions: Object.fromEntries(this.#counts),
         };
     }
-    #serial(task) {
-        this.#tick = this.#tick.then(task).catch(() => undefined);
+    #invalidate(lease,error) {
+        // A late failure from an old operation cannot clear a newly acquired fence.
+        if(this.#lease!==lease)return;
+        this.#lease=null;
+        this.#lastError=error;
+        this.#log('Tracking persistence invalidated lease',{reason:error,fence:lease?.fence??null});
+    }
+    #scheduleHeartbeat() {
+        // Renewal cannot wait behind a slow/queued sweep. PostgreSQL's lease
+        // row locks and expiry predicates remain the authoritative fence.
+        if(this.#heartbeatTick!==null)return;
+        this.#heartbeatTick=(this.#writer.withLeaseRenewal===undefined?this.#maintain():
+            this.#writer.withLeaseRenewal(()=>this.#maintain())).finally(()=>{this.#heartbeatTick=null;});
+    }
+    #scheduleSweep() {
+        // Coalesce missed ticks instead of accumulating an unbounded promise queue.
+        // Prefer an already-running renewal when the timer deadlines coincide.
+        if(this.#sweepTick!==null||this.#heartbeatTick!==null)return;
+        this.#sweepTick=this.#sweep().finally(()=>{this.#sweepTick=null;});
     }
     async #maintain() {
+        const lease=this.#lease;
         try {
             const phase=this.#options.phase?.();
-            const visiblePhase=this.#options.recoverAdaptive&&phase==='RUNNING'&&this.#reconciledFence!==this.#lease?.fence?'RECONCILING':phase;
-            if (this.#lease !== null && await this.#leases.heartbeat(this.#lease, visiblePhase))
+            const visiblePhase=this.#options.recoverAdaptive&&phase==='RUNNING'&&this.#reconciledFence!==lease?.fence?'RECONCILING':phase;
+            if (lease !== null && await this.#leases.heartbeat(lease, visiblePhase))
                 return;
-            if (this.#lease !== null)
-                this.#log('Tracking writer lease lost', { fence: this.#lease.fence });
+            // An overlapping write/sweep may already have invalidated this lease.
+            if (this.#lease !== lease) return;
+            if (lease !== null)
+                this.#log('Tracking writer lease lost', { fence: lease.fence });
             this.#lease = await this.#leases.acquire(this.#options.ownerId);
             if (this.#lease !== null)
                 this.#log('Tracking writer lease acquired', { fence: this.#lease.fence });
         }
         catch {
             // A heartbeat exception leaves ownership uncertain until a new acquisition succeeds.
-            this.#lease = null;
-            this.#lastError = 'LEASE_UNAVAILABLE';
+            this.#invalidate(lease,'LEASE_UNAVAILABLE');
         }
     }
     async #sweep() {
@@ -213,8 +231,7 @@ export class TrackingPersistence {
         }
         catch {
             // A failed sweep also makes the cached lease unsafe for subsequent writes.
-            this.#lease = null;
-            this.#lastError = 'SWEEP_FAILED';
+            this.#invalidate(lease,'SWEEP_FAILED');
         }
     }
 }

@@ -142,6 +142,62 @@ describeDatabase('Stage 13b B2 durable tracking writer', () => {
         await expect(shadow.apply(observation(vehicle, fix + 1000), { ...lease, ownerId:randomUUID() })).rejects.toBeInstanceOf(LeaseLostError);
         expect(observations).toHaveLength(1);
     });
+    it('independent adaptive jeepneys proceed through acknowledged hot state without reordering one jeepney',async()=>{
+        const a=await eligibleVehicle(),b=await eligibleVehicle();
+        const start=await dbNow(-4000);let release,entered;
+        const firstEntered=new Promise(resolve=>{entered=resolve;});
+        const paused=new Promise(resolve=>{release=resolve;});
+        const seen=[];let aSecondDone=false;
+        const concurrent=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async record=>{
+            seen.push([record.jeepneyId,record.revision]);
+            if(record.jeepneyId===a.jeepneyId&&record.revision==='1'){entered();await paused;}
+            return 1;
+        }});
+        const first=concurrent.apply(observation(a,start),lease);await firstEntered;
+        const second=concurrent.apply(observation(a,start+1000),lease).then(result=>{aSecondDone=true;return result;});
+        try{
+            const other=await Promise.race([concurrent.apply(observation(b,start),lease),delay(1000).then(()=>{throw Error('Independent tracker blocked behind Redis acknowledgement');})]);
+            expect(other.revision).toBe('1');expect(aSecondDone).toBe(false);
+            // Redis publication is outside SQL admission: renewal does not wait for it.
+            expect(await Promise.race([concurrent.withLeaseRenewal(()=>leases.heartbeat(lease)),delay(1000).then(()=>{throw Error('Renewal blocked by Redis I/O');})])).toBe(true);
+            expect(seen).toEqual([[a.jeepneyId,'1'],[b.jeepneyId,'1']]);
+        }finally{release();await Promise.allSettled([first,second]);}
+        expect((await first).revision).toBe('1');expect((await second).revision).toBe('2');
+        expect(seen).toEqual([[a.jeepneyId,'1'],[b.jeepneyId,'1'],[a.jeepneyId,'2']]);
+        expect((await state(a.jeepneyId)).writer_fence).toBe(lease.fence);
+    });
+    it('blocks new writer SQL until priority lease renewal releases the admission gate',async()=>{
+        const vehicle=await eligibleVehicle();const start=await dbNow(-2000);let resume,entered;
+        const started=new Promise(resolve=>{entered=resolve;});const hold=new Promise(resolve=>{resume=resolve;});
+        const concurrent=new TrackingStateWriter(pool,contexts,{adaptiveCheckpoint:true,afterCommit:async()=>1});
+        const renewal=concurrent.withLeaseRenewal(async()=>{entered();await hold;return leases.heartbeat(lease);});
+        await started;
+        let done=false;const pending=concurrent.apply(observation(vehicle,start),lease).then(result=>{done=true;return result;});
+        try{await delay(100);expect(done).toBe(false);await expect(state(vehicle.jeepneyId)).rejects.toThrow('No tracking state row');}
+        finally{resume();await Promise.allSettled([renewal,pending]);}
+        expect(await renewal).toBe(true);expect((await pending).revision).toBe('1');
+    });
+    it('priority lease renewal drains four real SQL readers and prevents a fifth from starving it',async()=>{
+        const vehicles=[];for(let i=0;i<5;i++)vehicles.push(await eligibleVehicle());
+        const start=await dbNow(-4000);let resume,allEntered,renewed=false;const entered=[];
+        const four=new Promise(resolve=>{allEntered=resolve;});const hold=new Promise(resolve=>{resume=resolve;});
+        const wrapped={resolve:async(id,client,point)=>{
+            entered.push(id);
+            if(entered.length===4)allEntered();
+            if(entered.length<=4)await hold;
+            else expect(renewed).toBe(true);
+            return contexts.resolve(id,client,point);
+        }};
+        const concurrent=new TrackingStateWriter(pool,wrapped,{adaptiveCheckpoint:true,afterCommit:async()=>1});
+        const first=vehicles.slice(0,4).map(vehicle=>concurrent.apply(observation(vehicle,start),lease));
+        await four;
+        const renewal=concurrent.withLeaseRenewal(async()=>{const result=await leases.heartbeat(lease);renewed=true;return result;});
+        const fifth=concurrent.apply(observation(vehicles[4],start),lease);
+        try{await delay(50);expect(entered).toHaveLength(4);expect(renewed).toBe(false);}
+        finally{resume();await Promise.allSettled([...first,renewal,fifth]);}
+        expect(await renewal).toBe(true);expect(entered).toHaveLength(5);
+        expect((await fifth).revision).toBe('1');expect((await Promise.all(first)).every(r=>r.revision==='1')).toBe(true);
+    });
     it('adaptive candidate reduces SQL checkpoints while every fix still drives deviation/re-entry and revisions', async () => {
         const vehicle = await eligibleVehicle();
         const start = await dbNow(0);

@@ -128,6 +128,15 @@ export class TrackingBridge {
             let ordinary = [];
             const devicesInWindow = new Set();
             let chain = Promise.resolve();
+            const lanes=this.#config.writeLanes??1;
+            const independent=new Map(),waiting=[];
+            let active=0;
+            async function withSlot(work){
+                if(active>=lanes)await new Promise(resolve=>waiting.push(resolve));
+                else active++;
+                try{if(!ended)await work();}
+                finally{const next=waiting.shift();if(next)next();else active--;}
+            }
             let timer = setTimeout(() => end('CONNECT_TIMEOUT'), this.#config.connectTimeoutMs);
             const onAbort = () => end('STOPPED');
             const end = (reason) => {
@@ -147,13 +156,27 @@ export class TrackingBridge {
                 catch { /* already closed */ }
                 // Native WebSocket hides the handshake status, so any failure may be an expired session.
                 this.#client.invalidateSession(cookie);
-                resolve(chain.then(() => reason));
+                resolve(Promise.all([chain,...independent.values()]).then(() => reason));
             };
             const enqueue = (task) => {
-                chain = chain.then(async () => { if (!ended)
+                chain = Promise.all([chain,...independent.values()]).then(async () => { if (!ended)
                     await task(); }).catch((error) => end(reasonOf(error)));
             };
             const dispatch = (frame, count = 1) => {
+                // A single-device status or fix can overlap only other tracker
+                // identities. Reconciliation, events, invalid/multi-item frames
+                // and batches remain barriers. Each device retains arrival order.
+                const id=frame.invalidItems===0&&frame.events.length===0&&frame.devices.length+frame.positions.length===1
+                    ? frame.devices[0]?.id??(frame.positions[0]?.valid===true?frame.positions[0].deviceId:undefined):undefined;
+                if(lanes>1&&this.#state==='RUNNING'&&id!==undefined){
+                    const run=Promise.all([chain,independent.get(id)]).then(()=>withSlot(()=>this.#process(frame)))
+                        .catch(error=>end(reasonOf(error))).finally(()=>{
+                            pending-=count;
+                            if(independent.get(id)===run)independent.delete(id);
+                        });
+                    independent.set(id,run);
+                    return;
+                }
                 enqueue(async () => {
                     try { await this.#process(frame); }
                     finally { pending -= count; }
@@ -297,7 +320,7 @@ export class TrackingBridge {
         this.#counters.positionsAccepted += positions.length;
         this.#counters.eventsAccepted += events.length;
         if (positions.length > 0)
-            this.#lastPositionAt = now;
+            this.#lastPositionAt = Math.max(this.#lastPositionAt??0,now);
     }
     #rememberEvent(id) {
         this.#seenEvents.add(id);

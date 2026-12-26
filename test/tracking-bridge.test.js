@@ -130,6 +130,31 @@ describe('tracking bridge lifecycle', () => {
         expect(f.accepted()).toEqual([101, 103]);
         expect(f.bridge.health().counters.positionsOutOfOrder).toBe(1);
     });
+    it('runs bounded independent tracker frames but preserves per-device and global barrier order', async()=>{
+        const started=[],finish=new Map();let active=0,peak=0;
+        const f=setup({env:{BRIDGE_WRITE_LANES:'2'},sink:batch=>{
+            if(batch.reconciliation)return;
+            const label=batch.devices.length?'status-'+batch.devices[0].id:batch.positions.map(p=>p.positionId).join(',');
+            started.push(label);peak=Math.max(peak,++active);
+            return new Promise(resolve=>finish.set(label,()=>{active--;resolve();}));
+        }});
+        f.client.devices.mockResolvedValue([device,{...device,id:2,uniqueId:'tracker-2'},{...device,id:3,uniqueId:'tracker-3'}]);
+        await running(f);
+        f.last().send({devices:[{...device,status:'online'}]});
+        f.last().send({positions:[pos(601,-3000)]});
+        f.last().send({positions:[pos(602,-3000,{deviceId:2})]});
+        f.last().send({positions:[pos(603,-3000,{deviceId:3})]});
+        f.last().send({positions:[pos(604,-2000),pos(605,-2000,{deviceId:2})]});
+        f.last().send({positions:[pos(606,-1000,{deviceId:3})]});
+        await flush();expect(started).toEqual(['status-1','602']);
+        finish.get('602')();await flush();expect(started).toEqual(['status-1','602','603']);
+        finish.get('status-1')();await flush();expect(started).toEqual(['status-1','602','603','601']);
+        finish.get('601')();await flush();expect(started).not.toContain('604,605');
+        finish.get('603')();await flush();expect(started.at(-1)).toBe('604,605');
+        finish.get('604,605')();await flush();expect(started.at(-1)).toBe('606');
+        finish.get('606')();await flush();expect(peak).toBe(2);expect(f.bridge.health().counters.positionsAccepted).toBe(6);
+        await f.bridge.stop();
+    });
     it('hands parseable invalid fixes to the sink separately so durable mode can record them (13b B4)', async () => {
         const f = setup();
         await running(f);

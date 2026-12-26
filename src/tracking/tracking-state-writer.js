@@ -47,6 +47,9 @@ export class TrackingStateWriter {
     #pending = new WeakMap();
     #adaptive;
     #adaptiveQueue = Promise.resolve();
+    #adaptiveVehicles = new Map();
+    #activeSql = new Set();
+    #renewalGate = null;
     #hot = new Map();
     #adaptivePending = new WeakMap();
     #recoveryRequired = new Set();
@@ -72,7 +75,7 @@ export class TrackingStateWriter {
         const jeepneyId = found.rows[0]?.jeepney_id;
         if (jeepneyId === undefined)
             return outcome('UNMAPPED');
-        return this.transaction((client) => this.applyLocked(client, jeepneyId, lease, { kind: 'POSITION', observation, parsed }));
+        return this.transaction((client) => this.applyLocked(client, jeepneyId, lease, { kind: 'POSITION', observation, parsed }),jeepneyId);
     }
     async adaptiveRecoveryRequest(uniqueId,lease) {
         if(!this.#adaptive)return null;
@@ -177,7 +180,7 @@ export class TrackingStateWriter {
             this.#pending.set(finalized,projectionOf(jeepneyId,next,lease,revision,direction?.corridorM));
             this.#adaptivePending.set(finalized,{jeepneyId,state:{...next,revision,durableRevision:revision},recovered:true});
             return finalized;
-        });
+        },jeepneyId);
     }
     /**
      * Bounded recovery may be impossible for one tracker (offline, stale, missing
@@ -223,7 +226,7 @@ export class TrackingStateWriter {
             const pending=this.#adaptivePending.get(result);
             if(pending)pending.recovered=true;
             return result;
-        });
+        },jeepneyId);
     }
     /** Tracker connectivity (B4-1): same lease, key, context revalidation and CAS as positions. */
     /**
@@ -266,14 +269,14 @@ export class TrackingStateWriter {
         const jeepneyId = found.rows[0]?.jeepney_id;
         if (jeepneyId === undefined)
             return outcome('UNMAPPED');
-        return this.transaction((client) => this.applyLocked(client, jeepneyId, lease, { kind: 'STATUS', observation, status }));
+        return this.transaction((client) => this.applyLocked(client, jeepneyId, lease, { kind: 'STATUS', observation, status }),jeepneyId);
     }
     /**
      * B4: materializes expiry, mapping removal or change, eligibility loss and A006 context changes for
      * one jeepney without an observation, under the same lock protocol and CAS as apply.
      */
     async reconcile(jeepneyId, lease) {
-        return this.transaction((client) => this.applyLocked(client, jeepneyId, lease, null));
+        return this.transaction((client) => this.applyLocked(client, jeepneyId, lease, null),jeepneyId);
     }
     /**
      * B4 sweep: one transaction per jeepney (X6), sequential, at most `limit` candidates per call.
@@ -576,23 +579,51 @@ export class TrackingStateWriter {
         return finalized;
     }
     /** Retries the whole transaction, never a statement, and acknowledges only after COMMIT. */
-    async transaction(work) {
+    async transaction(work,jeepneyId) {
         if (!this.#adaptive) return this.#transaction(work);
-        // Adaptive mode serializes whole observation + publish to
-        // prevent a later operation overtaking the private hot-state acknowledgement.
-        const run = this.#adaptiveQueue.then(() => this.#transaction(work));
-        this.#adaptiveQueue = run.catch(() => undefined);
+        // Strict post-COMMIT Redis acknowledgement order is per jeepney. The
+        // fenced SQL transaction maintains the shared advisory key. Independent
+        // vehicles may progress concurrently; a multi-vehicle batch remains a
+        // global barrier so its lock and projection ordering stay unchanged.
+        if(jeepneyId===undefined){
+            const run=Promise.all([this.#adaptiveQueue,...this.#adaptiveVehicles.values()]).then(()=>this.#transaction(work));
+            this.#adaptiveQueue=run.catch(()=>undefined);
+            return run;
+        }
+        const run=Promise.all([this.#adaptiveQueue,this.#adaptiveVehicles.get(jeepneyId)]).then(()=>this.#transaction(work));
+        const tail=run.catch(()=>undefined);
+        this.#adaptiveVehicles.set(jeepneyId,tail);
+        void tail.then(()=>{if(this.#adaptiveVehicles.get(jeepneyId)===tail)this.#adaptiveVehicles.delete(jeepneyId);});
         return run;
+    }
+    /** Give the lease row UPDATE priority over continuous FOR SHARE writers.
+     * Count only admitted SQL attempts (not queued observations or Redis I/O).
+     * The database still enforces owner, fence, expiry, and transaction locks.
+     */
+    async withLeaseRenewal(work){
+        if(this.#renewalGate!==null)throw Error('Lease renewal already in progress');
+        let unblock;
+        this.#renewalGate=new Promise(resolve=>{unblock=resolve;});
+        try{await Promise.all([...this.#activeSql]);return await work();}
+        finally{this.#renewalGate=null;unblock();}
+    }
+    async #admitSql(){
+        while(this.#renewalGate!==null)await this.#renewalGate;
+        let finished;
+        const active=new Promise(resolve=>{finished=resolve;});
+        this.#activeSql.add(active);
+        return ()=>{this.#activeSql.delete(active);finished();};
     }
     async #transaction(work) {
         const deadline = this.#now() + deadlineMs;
         for (let attempt = 1;; attempt += 1) {
             let failure, value, committed = false;
-            const client = await this.pool.connect();
+            const releaseAdmission=await this.#admitSql();
+            let client;
+            try{client=await this.pool.connect();}catch(error){releaseAdmission();throw error;}
             try {
-                await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-                await client.query("SET LOCAL lock_timeout = '1s'");
-                await client.query("SET LOCAL statement_timeout = '5s'");
+                // Static simple-query batch: one round trip, no interpolation.
+                await client.query("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '5s'");
                 value = await work(client);
                 await client.query('COMMIT');
                 committed = true;
@@ -603,6 +634,7 @@ export class TrackingStateWriter {
             }
             finally {
                 client.release();
+                releaseAdmission();
             }
             if (committed) {
                 // Never emit uncommitted state or hold a DB connection across Redis I/O.

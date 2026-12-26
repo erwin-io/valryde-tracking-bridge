@@ -156,6 +156,51 @@ describe('Stage 13b B4 durable persistence supervisor', () => {
             expect(persistence.health()).toMatchObject({leaseHeld:false,recoveryReady:false,lastError:'RECOVERY_FAILED'});
         }finally{await persistence.stop();}
     });
+    it('renews the original fenced lease through slow sweeps and five fixes per ten seconds without accumulating sweep work',async()=>{
+        const f=setup();
+        let expires=Date.now()+15000, sweeping=0, maximum=0;
+        const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+        f.leases.heartbeat.mockImplementation(async()=>{
+            await wait(100);
+            if(Date.now()>=expires)return false;
+            expires=Date.now()+15000;return true;
+        });
+        f.writer.sweep.mockImplementation(async()=>{
+            maximum=Math.max(maximum,++sweeping);
+            await wait(12000);sweeping--;return 0;
+        });
+        f.writer.apply.mockImplementation(async()=>{
+            await wait(1100);
+            if(Date.now()>=expires)throw new LeaseLostError();
+            return applied;
+        });
+        await f.persistence.start();
+        for(let wave=0;wave<3;wave++){
+            const fixes=Array.from({length:5},(_,i)=>({...position(wave*5+i+1,i*100),uniqueId:'synthetic-'+i}));
+            const sink=f.persistence.sink(batch(fixes)).then(()=>null,error=>error);
+            await vi.advanceTimersByTimeAsync(10000);expect(await sink).toBeNull();
+            expect(f.persistence.health()).toMatchObject({leaseHeld:true,fence:'1',lastError:null});
+        }
+        expect(f.leases.heartbeat.mock.calls.length).toBeGreaterThanOrEqual(5);
+        expect(f.leases.acquire).toHaveBeenCalledTimes(1);
+        expect(f.writer.apply).toHaveBeenCalledTimes(15);
+        expect(maximum).toBe(1);
+        expect(f.writer.sweep.mock.calls.length).toBeLessThanOrEqual(3);
+        const stop=f.persistence.stop();await vi.advanceTimersByTimeAsync(15000);await stop;
+        expect(f.leases.release).toHaveBeenCalledWith({ownerId:'owner-1',fence:'1'});
+    });
+    it('does not let an old sweep failure invalidate a newly acquired fence',async()=>{
+        const f=setup();let rejectSweep;
+        f.writer.sweep.mockImplementationOnce(()=>new Promise((_,reject)=>{rejectSweep=reject;}));
+        await f.persistence.start();await vi.advanceTimersByTimeAsync(1000);
+        f.leases.heartbeat.mockResolvedValueOnce(false);
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(f.persistence.health()).toMatchObject({leaseHeld:true,fence:'2'});
+        rejectSweep(new LeaseLostError());await vi.advanceTimersByTimeAsync(0);
+        expect(f.persistence.health()).toMatchObject({leaseHeld:true,fence:'2'});
+        await f.persistence.sink(batch([position(99,0)]));
+        expect(f.calls.at(-1).lease.fence).toBe('2');await f.persistence.stop();
+    });
     it('requires Redis for explicit deployment checkpoint mode and preserves legacy compatibility',()=>{
         const env={TRACCAR_BASE_URL:'http://127.0.0.1:8082',TRACCAR_EMAIL:'bridge@example.test',TRACCAR_PASSWORD:'x',
           VALRYDE_DATABASE_URL:'postgres://bridge@localhost/valryde'};
