@@ -18,6 +18,16 @@ describe('private live projection',()=>{
     expect(p.cell).toMatch(/^[0-9a-f]+$/);expect(p.gps_device_id).toBeUndefined();expect(p.traccar_device_id).toBeUndefined();
     expect(projectionOf('vehicle',{...state,tracker_status:'OFFLINE'},{fence:'1'},'2').position).toBeNull();
   });
+  it('publishes positive corridor evidence independently of direction, and fails closed',()=>{
+    const unknown={...state,route_direction_id:null,route_resolution:'AMBIGUOUS',route_compliance:'UNKNOWN'};
+    const project=(row,bound=100)=>projectionOf('vehicle',row,{fence:'1'},'2',undefined,bound);
+    expect(project(unknown)).toMatchObject({routeCorridorEligible:true,commuterEligible:false,directionId:null});
+    for(const patch of [{distance_m:null},{distance_m:101},{route_compliance:'OFF_ROUTE'},{location_status:'STALE'},
+      {tracker_status:'OFFLINE'},{route_id:null},{route_resolution:'INACTIVE'},{reentry_required:true}]){
+      expect(project({...unknown,...patch}).routeCorridorEligible).toBe(false);
+    }
+    expect(project(unknown,10).routeCorridorEligible).toBe(false);
+  });
   it('atomic projection evaluates version and TTL script with private channel',async()=>{
     const record=projectionOf('vehicle',state,{fence:'1'},'2');
     const publish=createLiveProjection({eval:(script,args)=>{

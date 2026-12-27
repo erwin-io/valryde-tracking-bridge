@@ -27,7 +27,7 @@ return 1
 const decimal = /^[1-9][0-9]*$/;
 const asIso = value => value == null ? null : new Date(value).toISOString();
 
-export function projectionOf(jeepneyId, next, lease, revision, corridorM) {
+export function projectionOf(jeepneyId, next, lease, revision, corridorM, routeCorridorM=corridorM) {
   const fresh = next.location_status === 'FRESH' && next.tracker_status === 'ONLINE' &&
     next.latitude !== null && next.longitude !== null && next.fix_time !== null &&
     next.fresh_until !== null;
@@ -37,6 +37,9 @@ export function projectionOf(jeepneyId, next, lease, revision, corridorM) {
     motionStatus:next.motion_status, distanceM:next.distance_m,
     commuterEligible:fresh && next.route_resolution==='RESOLVED' && next.route_compliance==='ON_ROUTE' &&
       Number.isFinite(next.distance_m) && Number.isFinite(corridorM) && next.distance_m<=corridorM,
+    routeCorridorEligible:fresh && next.route_id!=null && ['RESOLVED','AMBIGUOUS'].includes(next.route_resolution) &&
+      next.route_compliance!=='OFF_ROUTE' && !next.reentry_required && Number.isFinite(next.distance_m) &&
+      Number.isFinite(routeCorridorM) && next.distance_m<=routeCorridorM,
     position:fresh ? {latitude:next.latitude,longitude:next.longitude,heading:next.heading,
       speedKph:next.speed_kph,fixTime:asIso(next.fix_time)} : null,
     availableUntil:fresh ? asIso(next.fresh_until) : null,

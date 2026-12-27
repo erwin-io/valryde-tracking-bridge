@@ -378,7 +378,9 @@ export class TrackingStateWriter {
         const compliance = next;
         let durableEvent = false;
         const write = (disposition, reason = null) => this.persist(client, jeepneyId, current, next, lease, disposition, reason,
-            context.effectiveRouteDirection?.directions.find(d=>d.id===next.route_direction_id)?.corridorM, durable, clock.now, durableEvent);
+            context.effectiveRouteDirection?.directions.find(d=>d.id===next.route_direction_id)?.corridorM, durable, clock.now, durableEvent,
+            next.route_resolution==='AMBIGUOUS'&&context.effectiveRouteDirection?.directions.length?
+                Math.min(...context.effectiveRouteDirection.directions.map(d=>d.corridorM)):undefined);
         if (mapping === null) {
             // Reconcile only: the mapping is gone, so no provider identity or point may remain.
             if (current !== undefined && next.mapping_id !== null) {
@@ -518,7 +520,13 @@ export class TrackingStateWriter {
                 evidence.every(row=>!row.inside&&row.distance_m>row.corridor_m+routeWideOutsideMarginM)?evidence[0]:undefined;
             if(corridor!==undefined) transition=applyQualifyingFix(compliance,{inside:corridor.inside,
                 distanceM:corridor.distance_m,fixTime:parsed.fix,continuous,now:clock.now});
-            else resetCompliance(compliance,true,clock.now);
+            else {
+                resetCompliance(compliance,true,clock.now);
+                // Positive measured route-wide evidence, not a fabricated direction.
+                // For differing corridors, the projection uses the conservative
+                // minimum active width; unknown/outside evidence stays null.
+                if(evidence.some(row=>row.inside))compliance.distance_m=evidence[0].distance_m;
+            }
         } else resetCompliance(compliance,true,clock.now);
         durableEvent = transition !== null;
         const result = await write('APPLIED');
@@ -534,7 +542,7 @@ export class TrackingStateWriter {
         }
         return result;
     }
-    async persist(client, jeepneyId, current, next, lease, disposition, reason, corridorM, durable, now, durableEvent) {
+    async persist(client, jeepneyId, current, next, lease, disposition, reason, corridorM, durable, now, durableEvent, routeCorridorM=corridorM) {
         const changed = current === undefined
             ? disposition === 'APPLIED'
             : columns.some((column) => column !== 'writer_fence' && !same(current[column], next[column])) ||
@@ -549,7 +557,7 @@ export class TrackingStateWriter {
                 {hasDurableEvent: durableEvent});
             if (!checkpoint) {
                 const tentative = {...outcome(disposition, reason, true, revision),durableCheckpoint:false};
-                this.#pending.set(tentative, projectionOf(jeepneyId, next, lease, revision, corridorM));
+                this.#pending.set(tentative, projectionOf(jeepneyId, next, lease, revision, corridorM,routeCorridorM));
                 this.#adaptivePending.set(tentative, {jeepneyId, state:{...next,revision,durableRevision:durable.revision}});
                 return tentative;
             }
@@ -574,7 +582,7 @@ export class TrackingStateWriter {
             throw new Error('Tracking state row was inserted outside the shared advisory key');
         }
         const finalized = this.#adaptive ? {...outcome(disposition, reason, true, revision),durableCheckpoint:true} : outcome(disposition, reason, true, revision);
-        if (this.#afterCommit) this.#pending.set(finalized, projectionOf(jeepneyId, next, lease, revision, corridorM));
+        if (this.#afterCommit) this.#pending.set(finalized, projectionOf(jeepneyId, next, lease, revision, corridorM,routeCorridorM));
         if (this.#adaptive) this.#adaptivePending.set(finalized, {jeepneyId,state:{...next,revision,durableRevision:revision}});
         return finalized;
     }
